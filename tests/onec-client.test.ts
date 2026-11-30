@@ -399,9 +399,10 @@ describe("OneCClient — подсказки к ошибкам", () => {
     expect(err.hint).toMatch(/не отвечает/);
   });
 
-  it("formatOneCError для чужих ошибок возвращает стек как раньше", () => {
+  it("formatOneCError для чужих ошибок возвращает только сообщение, без стека и путей", () => {
     const e = new Error("boom");
-    expect(formatOneCError(e)).toBe(e.stack);
+    expect(formatOneCError(e)).toBe("boom");
+    expect(formatOneCError("plain")).toBe("plain");
   });
 });
 
@@ -737,6 +738,126 @@ describe("OneCClient — сеансы 1С (IBSession)", () => {
     } finally {
       await client.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// =============================================
+// Аудит безопасности: сеансы после сбоев, file_id, журнал аномалий
+// =============================================
+
+describe("OneCClient — сбои и журнал аномалий", () => {
+  let mock: OneCMock;
+
+  afterEach(async () => {
+    await mock?.close();
+    setLogLevel("ERROR");
+  });
+
+  function captureLog(level: string): { lines: () => string[]; restore: () => void } {
+    setLogLevel(level);
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    return {
+      lines: () => spy.mock.calls.map((c) => String(c[0])),
+      restore: () => spy.mockRestore(),
+    };
+  }
+
+  it("таймаут в сеансе: сеанс не возвращается в пул, следующий запрос открывает новый", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 150);
+    await client.callRpc("tools/list");
+    const [stuck] = [...mock.sessions.keys()];
+
+    mock.delayMs = 1500;
+    await expect(client.callRpc("tools/list")).rejects.toBeInstanceOf(OneCConnectionError);
+    mock.delayMs = 0;
+
+    // Сеанс, в котором 1С, возможно, ещё исполняет запрос, больше не выдаётся:
+    // иначе следующий вызов встал бы в очередь 1С за зависшим и тоже упал по таймауту
+    await client.callRpc("tools/list");
+    const rpc = mock.requests.filter((r) => r.path.endsWith("/rpc"));
+    expect(rpc.at(-1)!.ibsession).toBe("start");
+    expect(mockCookieValue(rpc.at(-1)!)).toBeUndefined();
+
+    await client.close();
+    const finishes = mock.requests.filter((r) => r.ibsession === "finish");
+    expect(finishes.map((r) => mockCookieValue(r))).toContain(stuck);
+  });
+
+  it("таймаут в сеансе пишется в WARNING с логином и тегом сеанса", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 150);
+    await client.callRpc("tools/list");
+    const log = captureLog("WARNING");
+    try {
+      mock.delayMs = 1500;
+      await client.callRpc("tools/list").catch(() => {});
+      mock.delayMs = 0;
+      const line = log.lines().find((l) => l.includes("Сеанс 1С выведен из пула"));
+      expect(line).toBeDefined();
+      expect(line).toContain("WARNING");
+      expect(line).toContain("user=alice");
+    } finally {
+      log.restore();
+      await client.close();
+    }
+  });
+
+  it("file_id из точек отклоняется до запроса в 1С", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    const dir = await mkdtemp(join(tmpdir(), "onec-dl-"));
+    try {
+      for (const bad of ["..", ".", "", "a/../b"]) {
+        await expect(client.downloadFile(bad, undefined, dir)).rejects.toThrow(/file_id/);
+      }
+      expect(mock.requests.filter((r) => r.path.includes("/files/"))).toHaveLength(0);
+    } finally {
+      await client.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("отказ 1С в доступе (401) на рабочем запросе пишется в WARNING с логином", async () => {
+    responder = () => ({ status: 401, raw: "" });
+    const client = new OneCClient(baseUrl, "bob", "pw");
+    const log = captureLog("WARNING");
+    try {
+      const err = await client.callRpc("tools/list").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(OneCHttpError);
+      const line = log.lines().find((l) => l.includes("1С отказала в доступе"));
+      expect(line).toBeDefined();
+      expect(line).toContain("user=bob");
+      expect(line).toContain("HTTP 401");
+    } finally {
+      log.restore();
+      await client.close();
+    }
+  });
+
+  it("смену публикации с use на AutoUse видно в INFO; первое определение режима — нет", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 5000, { maxAgeMs: 50 });
+    const log = captureLog("INFO");
+    try {
+      await client.callRpc("tools/list");
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      mock.mode = "autouse";
+      await client.callRpc("tools/list");
+      const switched = log.lines().filter((l) => l.includes("без управления сеансами"));
+      expect(switched).toHaveLength(1);
+      expect(switched[0]).toContain("INFO");
+      expect(switched[0]).toContain("user=alice");
+
+      // Обычная публикация AutoUse: определение режима при первом запросе — не событие
+      const quiet = new OneCClient(mock.url, "carol", "pc");
+      await quiet.callRpc("tools/list");
+      await quiet.close();
+      expect(log.lines().filter((l) => l.includes("user=carol"))).toHaveLength(0);
+    } finally {
+      log.restore();
+      await client.close();
     }
   });
 });

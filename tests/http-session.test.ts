@@ -43,6 +43,8 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     serverName: "test-mcp",
     serverVersion: "0.0.0",
     logLevel: "ERROR",
+    logDir: undefined,
+    logRetentionDays: 60,
     corsOrigins: ["*"],
     authMode: "none",
     publicUrl: undefined,
@@ -51,6 +53,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     oauth2RefreshTtl: 1209600,
     oauth2StorePath: undefined,
     oauth2RefreshGraceMs: 60_000,
+    oauth2AllowedRedirects: [],
     authRateLimitMaxAttempts: 5,
     authRateLimitWindowMs: 900_000,
     authRateLimitBlockMs: 60_000,
@@ -385,9 +388,35 @@ describe("save_file — ограничение каталога записи", (
   it("в HTTP-режиме запись по произвольному пути отклоняется", async () => {
     const sessionId = await initializeSession();
     const outside = process.platform === "win32" ? "C:\\evil-dir\\evil.bin" : "/etc/evil.bin";
-    const msg = await callSaveFile(sessionId, { file_id: "ref_files_a", path: outside });
+    setLogLevel("WARNING");
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const msg = await callSaveFile(sessionId, { file_id: "ref_files_a", path: outside });
+      expect(msg.result?.isError).toBe(true);
+      expect(msg.result?.content?.[0]?.text).toMatch(/outside/i);
+      // Попытка записи за пределы каталога — в журнал аномалий, без стека в ответе
+      const lines = spy.mock.calls.map((c) => String(c[0]));
+      expect(lines.some((l) => l.includes("WARNING") && l.includes("путь вне разрешённого"))).toBe(
+        true,
+      );
+      expect(msg.result?.content?.[0]?.text).not.toMatch(/\bat .*\.(js|ts):\d+/);
+    } finally {
+      spy.mockRestore();
+      setLogLevel("ERROR");
+    }
+  });
+
+  it("save_file с path: null — как без path (клиенты так передают необязательный аргумент)", async () => {
+    const sessionId = await initializeSession();
+    const msg = await callSaveFile(sessionId, { file_id: "ref_files_c", path: null });
+    expect(msg.result?.isError).toBe(false);
+  });
+
+  it("save_file с нестроковыми аргументами — понятная ошибка, а не исключение", async () => {
+    const sessionId = await initializeSession();
+    const msg = await callSaveFile(sessionId, { file_id: 42 });
     expect(msg.result?.isError).toBe(true);
-    expect(msg.result?.content?.[0]?.text).toMatch(/outside/i);
+    expect(msg.result?.content?.[0]?.text).toContain("file_id");
   });
 
   it("в HTTP-режиме файл без path сохраняется в служебный каталог", async () => {
@@ -1111,6 +1140,23 @@ describe("изоляция пользователей OAuth2 на /mcp", () => {
     }
   });
 
+  it("маршруты различают регистр: /MCP с валидным токеном не обслуживается как /mcp", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const mark = calls.length;
+      for (const path of ["/MCP", "/Mcp"]) {
+        const res = await send(base, { token: alice.access, path, body: initializeBody() });
+        expect(res.status, path).toBe(404);
+        await res.body?.cancel();
+      }
+      expect(calls.length).toBe(mark);
+    } finally {
+      await app.stop();
+    }
+  });
+
   it("попытка войти в чужую сессию пишется в WARNING с обоими логинами, без секретов", async () => {
     const app = await startOAuthApp();
     setLogLevel("WARNING");
@@ -1262,5 +1308,399 @@ describe("HTTP-режим с публикацией 1С в reuseSessions=use", (
     } finally {
       await app.stop();
     }
+  });
+});
+
+// =============================================
+// Аудит безопасности: OAuth2-ручки, заголовки, перебор паролей, журнал
+// =============================================
+
+describe("безопасность OAuth2 и HTTP", () => {
+  let authOnec: Server;
+  let authOnecUrl: string;
+  /** Сколько проверок учётки дошло до 1С. */
+  let onecChecks = 0;
+  /** Задержка ответа 1С — для параллельного перебора. */
+  let onecDelayMs = 0;
+
+  beforeAll(async () => {
+    // Мок 1С: пароль "right" подходит любому логину, остальное — 401
+    authOnec = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        onecChecks++;
+        const auth = req.headers.authorization ?? "";
+        const [, password] = Buffer.from(auth.replace(/^Basic /, ""), "base64")
+          .toString("utf8")
+          .split(":");
+        setTimeout(() => {
+          if (password !== "right") {
+            res.statusCode = 401;
+            res.end();
+            return;
+          }
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ status: "ok" }));
+        }, onecDelayMs);
+      });
+    });
+    await new Promise<void>((resolve) => authOnec.listen(0, "127.0.0.1", resolve));
+    authOnecUrl = `http://127.0.0.1:${(authOnec.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => authOnec.close(() => resolve()));
+  });
+
+  function startAuthApp(overrides: Partial<Config> = {}) {
+    return startApp({
+      onecUrl: authOnecUrl,
+      onecUsername: undefined,
+      onecPassword: "",
+      authMode: "oauth2",
+      authRateLimitMaxAttempts: 0,
+      ...overrides,
+    });
+  }
+
+  function authorizeQuery(redirectUri: string): string {
+    return new URLSearchParams({
+      response_type: "code",
+      client_id: "mcp-public-client",
+      redirect_uri: redirectUri,
+      code_challenge: "x".repeat(43),
+      code_challenge_method: "S256",
+      state: "st",
+    }).toString();
+  }
+
+  async function postAuthorize(
+    port: number,
+    redirectUri: string,
+    username = "u",
+    password = "right",
+  ): Promise<Response> {
+    return fetch(`http://127.0.0.1:${port}/authorize?${authorizeQuery(redirectUri)}`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ username, password }),
+      redirect: "manual",
+    });
+  }
+
+  function captureLog(level: string): { lines: () => string[]; restore: () => void } {
+    setLogLevel(level);
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    return {
+      lines: () => spy.mock.calls.map((c) => String(c[0])),
+      restore: () => {
+        spy.mockRestore();
+        setLogLevel("ERROR");
+      },
+    };
+  }
+
+  describe("redirect_uri на /authorize", () => {
+    it("чужой https-домен отклоняется до проверки пароля: код не выдаётся", async () => {
+      const app = await startAuthApp();
+      try {
+        const evil = "https://evil.example/cb";
+        const page = await fetch(`http://127.0.0.1:${app.port}/authorize?${authorizeQuery(evil)}`);
+        expect(page.status).toBe(400);
+        expect(await page.text()).toContain("evil.example");
+
+        onecChecks = 0;
+        const res = await postAuthorize(app.port, evil);
+        expect(res.status).toBe(400);
+        expect(res.headers.get("location")).toBeNull();
+        expect(onecChecks).toBe(0);
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("обманные адреса отклоняются: суффикс домена, http, userinfo, javascript:", async () => {
+      const app = await startAuthApp();
+      try {
+        for (const uri of [
+          "https://claude.ai.evil.example/cb",
+          "http://claude.ai/api/mcp/auth_callback",
+          "https://claude.ai@evil.example/cb",
+          "javascript:alert(1)",
+          "not a url",
+        ]) {
+          const res = await fetch(`http://127.0.0.1:${app.port}/authorize?${authorizeQuery(uri)}`);
+          expect(res.status, uri).toBe(400);
+        }
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("loopback с любым портом и известные клиенты разрешены", async () => {
+      const app = await startAuthApp();
+      try {
+        for (const uri of [
+          "http://127.0.0.1:11855/callback/qbsr-MODI-Eb",
+          "http://localhost:45373/callback",
+          "http://[::1]:8080/cb",
+          "https://claude.ai/api/mcp/auth_callback",
+          "https://chatgpt.com/connector_platform_oauth_redirect",
+          "cursor://anysphere.cursor-mcp/oauth/callback",
+        ]) {
+          const res = await fetch(`http://127.0.0.1:${app.port}/authorize?${authorizeQuery(uri)}`);
+          expect(res.status, uri).toBe(200);
+        }
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("код дописывается к redirect_uri с собственными параметрами корректно", async () => {
+      const app = await startAuthApp();
+      try {
+        const res = await postAuthorize(app.port, "http://127.0.0.1:5555/cb?x=1");
+        expect(res.status).toBe(302);
+        const location = new URL(res.headers.get("location") ?? "");
+        expect(location.origin + location.pathname).toBe("http://127.0.0.1:5555/cb");
+        expect(location.searchParams.get("x")).toBe("1");
+        expect(location.searchParams.get("code")).toBeTruthy();
+        expect(location.searchParams.get("state")).toBe("st");
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("список расширяется настройкой; публичный домен прокси разрешён; * снимает проверку", async () => {
+      const app = await startAuthApp({
+        oauth2AllowedRedirects: ["client.example.org", "*.corp.example"],
+        publicUrl: "https://mcp.example.net",
+      });
+      try {
+        for (const uri of [
+          "https://client.example.org/cb",
+          "https://a.corp.example/cb",
+          "https://mcp.example.net/callback",
+        ]) {
+          const res = await fetch(`http://127.0.0.1:${app.port}/authorize?${authorizeQuery(uri)}`);
+          expect(res.status, uri).toBe(200);
+        }
+        const res = await fetch(
+          `http://127.0.0.1:${app.port}/authorize?${authorizeQuery("https://corp.example.evil/cb")}`,
+        );
+        expect(res.status).toBe(400);
+      } finally {
+        await app.stop();
+      }
+
+      const open = await startAuthApp({ oauth2AllowedRedirects: ["*"] });
+      try {
+        const res = await fetch(
+          `http://127.0.0.1:${open.port}/authorize?${authorizeQuery("https://anything.example/cb")}`,
+        );
+        expect(res.status).toBe(200);
+      } finally {
+        await open.stop();
+      }
+    });
+
+    it("отклонённый redirect_uri пишется в WARNING с хостом и IP", async () => {
+      const app = await startAuthApp();
+      const log = captureLog("WARNING");
+      try {
+        await fetch(
+          `http://127.0.0.1:${app.port}/authorize?${authorizeQuery("https://evil.example/cb")}`,
+        );
+        const line = log.lines().find((l) => l.includes("redirect_uri отклонён"));
+        expect(line).toBeDefined();
+        expect(line).toContain("evil.example");
+        expect(line).toContain("ip=");
+      } finally {
+        log.restore();
+        await app.stop();
+      }
+    });
+  });
+
+  describe("порядок проверок и некорректные запросы", () => {
+    it("/mcp без токена отвечает 401 до разбора тела", async () => {
+      const app = await startAuthApp();
+      try {
+        const res = await fetch(`http://127.0.0.1:${app.port}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: ACCEPT },
+          body: "{not json",
+        });
+        expect(res.status).toBe(401);
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("POST /token и /authorize без тела — 400, а не 500", async () => {
+      const app = await startAuthApp();
+      try {
+        const token = await fetch(`http://127.0.0.1:${app.port}/token`, { method: "POST" });
+        expect(token.status).toBe(400);
+        const authorize = await fetch(
+          `http://127.0.0.1:${app.port}/authorize?${authorizeQuery("http://127.0.0.1:1/cb")}`,
+          { method: "POST" },
+        );
+        expect(authorize.status).toBe(400);
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("метаданные защищённого ресурса доступны и по пути с /mcp (RFC 9728)", async () => {
+      const app = await startAuthApp();
+      try {
+        const res = await fetch(
+          `http://127.0.0.1:${app.port}/.well-known/oauth-protected-resource/mcp`,
+        );
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as { authorization_servers?: unknown };
+        expect(json.authorization_servers).toBeDefined();
+      } finally {
+        await app.stop();
+      }
+    });
+  });
+
+  describe("заголовки безопасности", () => {
+    it("нет X-Powered-By, есть nosniff; /token — no-store; страница входа не встраивается в iframe", async () => {
+      const app = await startAuthApp();
+      try {
+        const info = await fetch(`http://127.0.0.1:${app.port}/info`);
+        expect(info.headers.get("x-powered-by")).toBeNull();
+        expect(info.headers.get("x-content-type-options")).toBe("nosniff");
+
+        const token = await fetch(`http://127.0.0.1:${app.port}/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "password", username: "u", password: "right" }),
+        });
+        expect(token.status).toBe(200);
+        expect(token.headers.get("cache-control")).toContain("no-store");
+        expect(token.headers.get("pragma")).toBe("no-cache");
+
+        const page = await fetch(
+          `http://127.0.0.1:${app.port}/authorize?${authorizeQuery("http://127.0.0.1:1/cb")}`,
+        );
+        expect(page.status).toBe(200);
+        expect(page.headers.get("x-frame-options")).toBe("DENY");
+        expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+        expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(page.headers.get("cache-control")).toContain("no-store");
+      } finally {
+        await app.stop();
+      }
+    });
+  });
+
+  describe("перебор паролей", () => {
+    it("логин в счётчике попыток не зависит от регистра (1С регистр не различает)", async () => {
+      const app = await startAuthApp({ authRateLimitMaxAttempts: 3, authRateLimitByIp: false });
+      try {
+        for (const login of ["Bob", "BOB", "bob "]) {
+          const res = await postAuthorize(app.port, "http://127.0.0.1:1/cb", login, "wrong");
+          expect(res.status).toBe(401);
+        }
+        const blocked = await postAuthorize(app.port, "http://127.0.0.1:1/cb", "bOb", "wrong");
+        expect(blocked.status).toBe(429);
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("одновременные входы разных сотрудников с одного IP (NAT) не упираются в резерв", async () => {
+      const app = await startAuthApp({ authRateLimitMaxAttempts: 2, authRateLimitByIp: true });
+      onecDelayMs = 100;
+      try {
+        const results = await Promise.all(
+          ["anna", "boris", "vera", "gleb", "dina"].map((username) =>
+            fetch(`http://127.0.0.1:${app.port}/token`, {
+              method: "POST",
+              headers: { "content-type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({ grant_type: "password", username, password: "right" }),
+            }),
+          ),
+        );
+        expect(results.map((r) => r.status)).toEqual([200, 200, 200, 200, 200]);
+      } finally {
+        onecDelayMs = 0;
+        await app.stop();
+      }
+    });
+
+    it("/register с тысячами мусорных redirect_uris пишет короткую запись", async () => {
+      const app = await startAuthApp();
+      const log = captureLog("WARNING");
+      try {
+        const res = await fetch(`http://127.0.0.1:${app.port}/register`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ redirect_uris: Array.from({ length: 20_000 }, () => 1) }),
+        });
+        expect(res.status).toBe(200);
+        const line = log.lines().find((l) => l.includes("вне политики"));
+        expect(line).toBeDefined();
+        expect(line!.length).toBeLessThan(1500);
+        expect(line).toContain("и ещё");
+      } finally {
+        log.restore();
+        await app.stop();
+      }
+    });
+
+    it("параллельные попытки не обходят лимит: до 1С доходит не больше лимита", async () => {
+      const app = await startAuthApp({ authRateLimitMaxAttempts: 3, authRateLimitByIp: false });
+      onecDelayMs = 150;
+      onecChecks = 0;
+      try {
+        const results = await Promise.all(
+          Array.from({ length: 10 }, (_, i) =>
+            fetch(`http://127.0.0.1:${app.port}/token`, {
+              method: "POST",
+              headers: { "content-type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({
+                grant_type: "password",
+                username: "victim",
+                password: `guess-${i}`,
+              }),
+            }),
+          ),
+        );
+        expect(onecChecks).toBeLessThanOrEqual(3);
+        expect(results.filter((r) => r.status === 429).length).toBeGreaterThanOrEqual(7);
+      } finally {
+        onecDelayMs = 0;
+        await app.stop();
+      }
+    });
+
+    it("неудачный вход и отказ по лимиту пишутся в WARNING с IP; логин без переводов строк", async () => {
+      const app = await startAuthApp({ authRateLimitMaxAttempts: 1, authRateLimitByIp: false });
+      const log = captureLog("WARNING");
+      try {
+        const forged = "eve\n2026-01-01T00:00:00.000Z - main - INFO - подделка";
+        await postAuthorize(app.port, "http://127.0.0.1:1/cb", forged, "wrong");
+        await postAuthorize(app.port, "http://127.0.0.1:1/cb", forged, "wrong");
+        const lines = log.lines();
+        const failed = lines.find((l) => l.includes("Неудачный вход"));
+        expect(failed).toBeDefined();
+        expect(failed).toContain("ip=");
+        const limited = lines.find((l) => l.includes("Вход отклонён лимитом попыток"));
+        expect(limited).toBeDefined();
+        expect(limited).toContain("ip=");
+        // Каждая запись — ровно одна строка: перевод строки из логина не создаёт новую
+        for (const chunk of lines) {
+          expect(chunk.trimEnd().split("\n")).toHaveLength(1);
+        }
+      } finally {
+        log.restore();
+        await app.stop();
+      }
+    });
   });
 });

@@ -60,6 +60,13 @@ const configSchema = z.object({
 
   // Настройки логирования
   logLevel: z.enum(["DEBUG", "INFO", "WARNING", "ERROR"]).default("INFO"),
+  /**
+   * Каталог суточных файлов лога (`mcp-YYYY-MM-DD.log`) в дополнение к stderr.
+   * Не задан — только stderr. В Docker-образе — /app/data/logs (том переживает деплой).
+   */
+  logDir: z.string().optional(),
+  /** Сколько суток хранить файлы лога; старые удаляются при старте и смене суток. */
+  logRetentionDays: z.coerce.number().int().min(1).default(60),
 
   // Настройки безопасности
   corsOrigins: z.array(z.string()).default(["*"]),
@@ -76,6 +83,12 @@ const configSchema = z.object({
   oauth2CodeTtl: z.coerce.number().int().default(120),
   oauth2AccessTtl: z.coerce.number().int().default(3600),
   oauth2RefreshTtl: z.coerce.number().int().default(1209600),
+  /**
+   * Дополнительные разрешённые адреса возврата OAuth2 (redirect_uri) сверх
+   * встроенного списка: домен (только https, точное совпадение), `*.домен`
+   * (поддомены), `схема:` (приложение со своей схемой) или `*` — без проверки.
+   */
+  oauth2AllowedRedirects: z.array(z.string()).default([]),
   /** Путь к JSON-снапшоту OAuth2-токенов; если не задан — токены только в памяти. */
   oauth2StorePath: z.string().optional(),
   /** Окно идемпотентности при ротации refresh-токена (мс). */
@@ -134,6 +147,24 @@ function env(key: string): string | undefined {
 }
 
 /**
+ * Список из переменной окружения: JSON-массив или значения через запятую.
+ * Пустая или отсутствующая переменная — undefined (значение по умолчанию).
+ */
+function parseList(raw: string | undefined): string[] | undefined {
+  if (!raw?.trim()) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.map(String);
+  } catch {
+    // не JSON — список через запятую
+  }
+  return raw
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+/**
  * Получить конфигурацию из переменных окружения.
  */
 export function getConfig(): Config {
@@ -157,6 +188,8 @@ export function getConfig(): Config {
     }
   }
 
+  const allowedRedirects = parseList(env("OAUTH2_ALLOWED_REDIRECTS"));
+
   const raw = {
     host: env("HOST"),
     port: env("PORT"),
@@ -174,6 +207,8 @@ export function getConfig(): Config {
     maxSessions: env("MAX_SESSIONS"),
     saveFileDir: env("SAVE_FILE_DIR"),
     logLevel: env("LOG_LEVEL"),
+    logDir: env("LOG_DIR") || undefined,
+    logRetentionDays: env("LOG_RETENTION_DAYS"),
     corsOrigins,
     allowedHosts,
     authMode: env("AUTH_MODE"),
@@ -181,6 +216,7 @@ export function getConfig(): Config {
     oauth2CodeTtl: env("OAUTH2_CODE_TTL"),
     oauth2AccessTtl: env("OAUTH2_ACCESS_TTL"),
     oauth2RefreshTtl: env("OAUTH2_REFRESH_TTL"),
+    oauth2AllowedRedirects: allowedRedirects,
     oauth2StorePath: env("OAUTH2_STORE_PATH"),
     oauth2RefreshGraceMs: env("OAUTH2_REFRESH_GRACE_MS"),
     oauth2RevokeOnReuse: env("OAUTH2_REVOKE_ON_REUSE"),

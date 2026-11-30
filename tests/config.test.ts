@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { getConfig, PACKAGE_VERSION } from "../src/config.js";
+import { riskyHttpSettings } from "../src/main.js";
 
 // Все переменные окружения, которые читает getConfig — изолируем их между тестами,
 // чтобы окружение запуска (CI/локально) не влияло на результат.
@@ -13,6 +14,8 @@ const MCP_KEYS = [
   "MCP_ONEC_TIMEOUT",
   "MCP_SERVER_NAME",
   "MCP_LOG_LEVEL",
+  "MCP_LOG_DIR",
+  "MCP_LOG_RETENTION_DAYS",
   "MCP_CORS_ORIGINS",
   "MCP_AUTH_MODE",
   "MCP_PUBLIC_URL",
@@ -20,6 +23,7 @@ const MCP_KEYS = [
   "MCP_OAUTH2_ACCESS_TTL",
   "MCP_OAUTH2_REFRESH_TTL",
   "MCP_OAUTH2_STORE_PATH",
+  "MCP_OAUTH2_ALLOWED_REDIRECTS",
   "MCP_OAUTH2_REFRESH_GRACE_MS",
   "MCP_OAUTH2_REVOKE_ON_REUSE",
   "MCP_AUTH_RATE_LIMIT_MAX_ATTEMPTS",
@@ -88,6 +92,27 @@ describe("getConfig", () => {
     process.env.MCP_ONEC_URL = "http://localhost/base";
     process.env.MCP_OAUTH2_REVOKE_ON_REUSE = "false";
     expect(getConfig().oauth2RevokeOnReuse).toBe(false);
+  });
+
+  it("MCP_OAUTH2_ALLOWED_REDIRECTS: по умолчанию пусто, читает список через запятую и JSON", () => {
+    process.env.MCP_ONEC_URL = "http://localhost/base";
+    expect(getConfig().oauth2AllowedRedirects).toEqual([]);
+    process.env.MCP_OAUTH2_ALLOWED_REDIRECTS = " a.example , *.b.example,myapp: ";
+    expect(getConfig().oauth2AllowedRedirects).toEqual(["a.example", "*.b.example", "myapp:"]);
+    process.env.MCP_OAUTH2_ALLOWED_REDIRECTS = JSON.stringify(["c.example"]);
+    expect(getConfig().oauth2AllowedRedirects).toEqual(["c.example"]);
+  });
+
+  it("лог в файлы: по умолчанию выключен, срок хранения 60 суток; настраивается", () => {
+    process.env.MCP_ONEC_URL = "http://localhost/base";
+    expect(getConfig().logDir).toBeUndefined();
+    expect(getConfig().logRetentionDays).toBe(60);
+    process.env.MCP_LOG_DIR = "/app/data/logs";
+    process.env.MCP_LOG_RETENTION_DAYS = "30";
+    expect(getConfig().logDir).toBe("/app/data/logs");
+    expect(getConfig().logRetentionDays).toBe(30);
+    process.env.MCP_LOG_RETENTION_DAYS = "0";
+    expect(() => getConfig()).toThrow();
   });
 
   it("приводит порт из строки к числу", () => {
@@ -299,5 +324,39 @@ describe("getConfig", () => {
     process.env.MCP_ONEC_URL = "http://localhost/base";
     process.env.MCP_TRUST_PROXY = "loopback";
     expect(getConfig().trustProxy).toBe("loopback");
+  });
+});
+
+describe("riskyHttpSettings — предупреждения при старте HTTP-режима", () => {
+  const base = () => {
+    process.env.MCP_ONEC_URL = "http://localhost/base";
+    return getConfig();
+  };
+
+  it("безопасная конфигурация по умолчанию (127.0.0.1) — без предупреждений", () => {
+    expect(riskyHttpSettings(base())).toEqual([]);
+  });
+
+  it("none на 0.0.0.0, trust proxy = true, oauth2 без PUBLIC_URL, redirect * — по предупреждению", () => {
+    const cfg = base();
+    expect(riskyHttpSettings({ ...cfg, host: "0.0.0.0" }).join()).toMatch(/без авторизации/);
+    expect(riskyHttpSettings({ ...cfg, trustProxy: true }).join()).toMatch(/X-Forwarded-For/);
+    expect(riskyHttpSettings({ ...cfg, authMode: "oauth2" }).join()).toMatch(/MCP_PUBLIC_URL/);
+    expect(
+      riskyHttpSettings({
+        ...cfg,
+        authMode: "oauth2",
+        publicUrl: "https://x.example",
+        oauth2AllowedRedirects: ["*"],
+      }).join(),
+    ).toMatch(/redirect_uri/);
+    expect(
+      riskyHttpSettings({
+        ...cfg,
+        authMode: "oauth2",
+        publicUrl: "https://x.example",
+        trustProxy: 1,
+      }),
+    ).toEqual([]);
   });
 });

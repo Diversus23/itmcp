@@ -11,7 +11,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { createLogger } from "../logger.js";
+import { createLogger, sanitizeForLog } from "../logger.js";
 
 const logger = createLogger("rate-limit");
 
@@ -28,6 +28,8 @@ const DEFAULT_BASE_BLOCK_MS = 60_000; // 1 минута
 const DEFAULT_MAX_BLOCK_MS = 3_600_000; // 1 час
 const DEFAULT_MAX_ENTRIES = 10_000;
 const DEFAULT_CLEANUP_INTERVAL_MS = 60_000;
+/** Retry-After, когда лимит занят попытками в полёте: они скоро завершатся. */
+const PENDING_RETRY_AFTER_MS = 1_000;
 
 export interface AuthRateLimiterOptions {
   /** Число неудачных попыток в окне до блокировки. */
@@ -54,6 +56,8 @@ interface AttemptEntry {
 
 export class AuthRateLimiter {
   private entries = new Map<string, AttemptEntry>();
+  /** Попытки в полёте (пароль проверяется в 1С) по нормализованному ключу. */
+  private readonly pending = new Map<string, number>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly maxAttempts: number;
@@ -109,6 +113,54 @@ export class AuthRateLimiter {
   }
 
   /**
+   * Проверка с резервом попытки на время проверки пароля. Без резерва пачка
+   * параллельных запросов проходила `check` до первой записанной неудачи и вся
+   * уходила в 1С: лимит 5 попыток пропускал сотни догадок за один всплеск.
+   * Резерв засчитывается как возможная неудача: попыток в полёте и накопленных
+   * неудач вместе не больше `maxAttempts`. `release` вызывается после
+   * `recordFailure`/`recordSuccess`, повторный вызов ничего не делает.
+   *
+   * `reserveKeys` — ключи, на которые ставится резерв (по умолчанию все). Общий
+   * ключ вроде IP за NAT резервировать не стоит: иначе одновременные входы разных
+   * сотрудников упирались бы в лимит, хотя неудач не было. Блокировку по всем
+   * `keys` резерв не отменяет.
+   */
+  acquire(
+    keys: string[],
+    reserveKeys: string[] = keys,
+  ): { allowed: true; release: () => void } | { allowed: false; retryAfterMs: number } {
+    const blocked = this.check(keys);
+    if (!blocked.allowed) return blocked;
+
+    const now = Date.now();
+    const normalized = reserveKeys.map((k) => AuthRateLimiter.normalizeKey(k));
+    for (const key of normalized) {
+      const entry = this.entries.get(key);
+      const failures = entry && now - entry.windowStart <= this.windowMs ? entry.failures : 0;
+      if (failures + (this.pending.get(key) ?? 0) >= this.maxAttempts) {
+        return { allowed: false, retryAfterMs: PENDING_RETRY_AFTER_MS };
+      }
+    }
+
+    for (const key of normalized) {
+      this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
+    }
+    let released = false;
+    return {
+      allowed: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        for (const key of normalized) {
+          const left = (this.pending.get(key) ?? 0) - 1;
+          if (left > 0) this.pending.set(key, left);
+          else this.pending.delete(key);
+        }
+      },
+    };
+  }
+
+  /**
    * Регистрация неудачной попытки авторизации по всем ключам.
    * При достижении лимита ключ блокируется на
    * min(baseBlockMs * 2^blockCount, maxBlockMs).
@@ -140,7 +192,7 @@ export class AuthRateLimiter {
         entry.failures = 0;
         entry.windowStart = now;
         logger.warning(
-          `Превышен лимит неудачных попыток авторизации для ${key} — блокировка на ${Math.round(blockMs / 1000)}с`,
+          `Превышен лимит неудачных попыток авторизации для ${sanitizeForLog(key)} — блокировка на ${Math.round(blockMs / 1000)}с`,
         );
       }
 

@@ -25,6 +25,15 @@ services:
       # перезапуск разлогинит всех клиентов. Выполните на хосте:
       #   mkdir -p ./data && chown -R 1000:1000 ./data
     restart: unless-stopped
+    # Ротация лога Docker: без неё json-file растёт без ограничений, пока не
+    # кончится диск. Не больше 5 файлов по 20 МБ. Этот лог удаляется вместе с
+    # контейнером (каждый `up -d --build`); долгая история — в суточных файлах
+    # /app/data/logs на томе (MCP_LOG_DIR, хранение MCP_LOG_RETENTION_DAYS суток).
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     # Если 1С на хосте - раскомментируйте для доступа через host.docker.internal
     # extra_hosts:
     #   - "host.docker.internal:host-gateway"

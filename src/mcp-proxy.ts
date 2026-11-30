@@ -215,14 +215,24 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
     try {
       // save_file выполняется локально в proxy (скачивание файла на диск)
       if (name === "save_file") {
-        const fileId = (args as Record<string, unknown>)?.file_id as string;
-        const destPath = (args as Record<string, unknown>)?.path as string | undefined;
+        const fileId = args?.file_id;
+        // null — как отсутствующий аргумент: так часть клиентов передаёт необязательные
+        const destPath = args?.path ?? undefined;
 
-        if (!fileId) {
+        if (
+          typeof fileId !== "string" ||
+          !fileId ||
+          (destPath !== undefined && typeof destPath !== "string")
+        ) {
           logOutcome("isError");
           return {
             content: [
-              { type: "text" as const, text: JSON.stringify({ error: "file_id is required" }) },
+              {
+                type: "text" as const,
+                text: JSON.stringify({
+                  error: "file_id (string) is required; path must be a string",
+                }),
+              },
             ],
             isError: true,
           };
@@ -230,7 +240,9 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
 
         logger.debug(`save_file: скачивание ${fileId}`);
         const result = await client.downloadFile(fileId, destPath, saveFileAllowedDir);
-        logOutcome("ok");
+        // Размер — для поиска аномалий (выгрузка гигабайт); имя файла не пишем: в нём
+        // бывают персональные данные
+        logOutcome(`ok размер=${result.size}${destPath ? " path=задан" : ""}`);
 
         return {
           content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -248,6 +260,16 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
 
       return { content: result.content, isError: result.isError };
     } catch (e) {
+      if (
+        name === "save_file" &&
+        e instanceof Error &&
+        /outside of the allowed directory/.test(e.message)
+      ) {
+        // Попытка записи за пределы белого каталога: сбой модели или prompt injection
+        logger.warning(
+          `save_file: путь вне разрешённого каталога отклонён: sid=${shortSessionId(extra.sessionId)} user=${username || "-"}`,
+        );
+      }
       logger.error(`Ошибка при вызове инструмента ${name}`, e);
       logOutcome("exception");
       return {

@@ -4,12 +4,45 @@
 
 import { Command } from "commander";
 import { config as loadDotenv } from "dotenv";
-import { getConfig, PACKAGE_VERSION } from "./config.js";
-import { setLogLevel, createLogger } from "./logger.js";
+import { getConfig, PACKAGE_VERSION, type Config } from "./config.js";
+import { configureFileLog, setLogLevel, createLogger } from "./logger.js";
 import { runHttpServer } from "./http-server.js";
 import { runStdioServer } from "./stdio-server.js";
 
 const logger = createLogger("main");
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+/**
+ * Настройки HTTP-режима, при которых прокси работает, но уязвим. Пишутся в
+ * WARNING при старте: по логу видно, что конфигурация рискованная, ещё до инцидента.
+ */
+export function riskyHttpSettings(config: Config): string[] {
+  const warnings: string[] = [];
+  if (config.authMode === "none" && !LOOPBACK_HOSTS.has(config.host)) {
+    warnings.push(
+      `Режим без авторизации (MCP_AUTH_MODE=none) слушает ${config.host}: любой, кто достучится до порта, ` +
+        `работает в 1С под учёткой ${config.onecUsername ?? "-"}. Включите oauth2 или слушайте только 127.0.0.1.`,
+    );
+  }
+  if (config.trustProxy === true) {
+    warnings.push(
+      "MCP_TRUST_PROXY=true доверяет X-Forwarded-For от любого клиента: IP для лимита попыток входа можно подделать. " +
+        "Укажите число хопов (1) или адрес reverse proxy.",
+    );
+  }
+  if (config.authMode === "oauth2" && !config.publicUrl) {
+    warnings.push(
+      "MCP_PUBLIC_URL не задан: адреса OAuth2 в метаданных строятся из заголовка Host запроса.",
+    );
+  }
+  if (config.oauth2AllowedRedirects.includes("*")) {
+    warnings.push(
+      "MCP_OAUTH2_ALLOWED_REDIRECTS=* отключает проверку redirect_uri: ссылка на страницу входа может увести код авторизации на чужой сайт.",
+    );
+  }
+  return warnings;
+}
 
 export async function main(): Promise<void> {
   const program = new Command();
@@ -67,6 +100,17 @@ export async function main(): Promise<void> {
 
   // Настройка логирования
   setLogLevel(config.logLevel);
+  if (config.logDir) {
+    try {
+      configureFileLog({ dir: config.logDir, retentionDays: config.logRetentionDays });
+      logger.info(
+        `Лог пишется также в ${config.logDir} (файл на сутки, хранение ${config.logRetentionDays} сут.)`,
+      );
+    } catch (e) {
+      // Каталог недоступен (права на томе): работаем со stderr, но громко
+      logger.error(`Не удалось включить запись лога в ${config.logDir}`, e);
+    }
+  }
 
   // Валидация режима авторизации
   if (mode === "stdio" && config.authMode === "oauth2") {
@@ -92,6 +136,10 @@ export async function main(): Promise<void> {
     logger.warning(
       'CORS настроен на прием запросов с любого домена ("*"). Для production рекомендуется ограничить MCP_CORS_ORIGINS.',
     );
+  }
+
+  if (mode === "http") {
+    for (const warning of riskyHttpSettings(config)) logger.warning(warning);
   }
 
   logger.debug(`Режим работы: ${mode}`);

@@ -19,7 +19,13 @@ FROM node:26-slim
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts
+# После установки прод-зависимостей npm в образе не нужен: процесс запускается
+# через node. Удаляем npm/npx и кэш — меньше пакетов для сканеров уязвимостей
+# (CVE во вложенных зависимостях npm) и меньше инструментов у атакующего.
+RUN npm ci --omit=dev --ignore-scripts \
+  && npm cache clean --force \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+    /usr/local/lib/node_modules/corepack /usr/local/bin/corepack /root/.npm
 
 COPY --from=builder /app/dist ./dist/
 
@@ -42,6 +48,10 @@ ENV MCP_PORT=8000
 # перезапуск контейнера сбрасывает всех клиентов на повторную авторизацию.
 # Значение можно переопределить в .env (env_file в docker-compose).
 ENV MCP_OAUTH2_STORE_PATH=/app/data/oauth2.json
+# Лог дублируется в суточные файлы на том же томе: история переживает деплой
+# (лог Docker удаляется вместе с контейнером), файлы старше
+# MCP_LOG_RETENTION_DAYS (по умолчанию 60) удаляются автоматически.
+ENV MCP_LOG_DIR=/app/data/logs
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://localhost:8000/health').then(r=>{process.exit(r.ok?0:1)}).catch(()=>process.exit(1))"

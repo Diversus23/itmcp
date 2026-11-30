@@ -17,6 +17,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMCPProxyServer, onecSessionOptions, prefetchInstructions } from "./mcp-proxy.js";
 import { OneCClient, OneCHttpError, OneCRequestError, formatOneCError } from "./onec-client.js";
 import { AuthRateLimiter, OAuth2Service, OAuth2Store } from "./auth/index.js";
+import {
+  buildRedirectUrl,
+  createRedirectPolicy,
+  redirectHostForLog,
+} from "./auth/redirect-policy.js";
 import type { Config } from "./config.js";
 import { createLogger, formatError, sanitizeForLog, shortSessionId } from "./logger.js";
 
@@ -165,7 +170,8 @@ async function validateOneCCredentials(
     // HTTP 401/403 — ошибка авторизации. Решаем по коду статуса, а не по
     // тексту: в сообщении теперь есть фрагмент тела ответа 1С
     if (e instanceof OneCHttpError && (e.statusCode === 401 || e.statusCode === 403)) {
-      logger.warning(`Ошибка авторизации 1С для пользователя ${username}: ${msg}`);
+      // Неудачный вход с IP и ручкой пишет вызывающий обработчик (WARNING)
+      logger.debug(`Ошибка авторизации 1С для пользователя ${sanitizeForLog(username)}: ${msg}`);
       return { valid: false, error: "auth", details: msg };
     }
 
@@ -387,8 +393,9 @@ const PAGE_STYLES = `
   .back-link:hover { color: var(--accent-hover); text-decoration: underline; }
 `.trim();
 
-function renderLoginPage(qs: string, config: Config): string {
+function renderLoginPage(qs: string, config: Config, returnTo: string): string {
   const serverName = escapeHtml(config.serverName);
+  const safeReturnTo = escapeHtml(returnTo);
   const serverVersion = escapeHtml(config.serverVersion);
   return `<!DOCTYPE html>
 <html lang="ru">
@@ -402,7 +409,7 @@ function renderLoginPage(qs: string, config: Config): string {
   <main class="card">
     <div class="brand"><span class="brand-dot"></span>1C MCP</div>
     <h1>Вход в 1С</h1>
-    <p class="subtitle">Укажите учетные данные пользователя 1С</p>
+    <p class="subtitle">Укажите учетные данные пользователя 1С. После входа вы вернётесь в: <strong>${safeReturnTo}</strong></p>
     <form method="post" action="/authorize?${qs}" autocomplete="on">
       <div>
         <label for="username">Логин</label>
@@ -585,8 +592,17 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
   const app = express();
 
   // Пути различают регистр: /MCP не совпадает с маршрутом /mcp. Это второй
-  // рубеж к проверке токена, которая сама сравнивает путь без учёта регистра
+  // рубеж к проверке токена, которая сама сравнивает путь без учёта регистра.
+  // Только до первого app.use/app.get: Express 5 создаёт роутер лениво при
+  // первом обращении и берёт настройку из того момента
   app.set("case sensitive routing", true);
+
+  // Версию Express наружу не сообщаем
+  app.disable("x-powered-by");
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.set("X-Content-Type-Options", "nosniff");
+    next();
+  });
 
   // За reverse proxy req.ip должен браться из X-Forwarded-For, иначе
   // rate limiting по IP будет видеть только адрес прокси
@@ -641,13 +657,6 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
     res.once("close", logRequest);
     next();
   });
-
-  // Большой лимит тела — только для /mcp (крупные tool calls). Остальным
-  // эндпоинтам (OAuth-ручки и пр.) хватает 100kb: иначе неавторизованный
-  // клиент мог бы исчерпывать память 50-мегабайтными телами на /token
-  app.use("/mcp", express.json({ limit: "50mb" }));
-  app.use(express.json({ limit: "100kb" }));
-  app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
   // CORS — корректная обработка credentials + origin
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -748,8 +757,16 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
   // Кэширующий валидатор — используется во всех OAuth-хендлерах
   const validateCreds = createCachedValidator(config);
 
-  // Bearer middleware
+  // Bearer middleware — до разбора тела: запрос без токена на /mcp получает 401,
+  // не заставив сервер разбирать до 50 МБ JSON
   app.use(createBearerMiddleware(config, oauth2Service));
+
+  // Большой лимит тела — только для /mcp (крупные tool calls). Остальным
+  // эндпоинтам (OAuth-ручки и пр.) хватает 100kb: иначе неавторизованный
+  // клиент мог бы исчерпывать память 50-мегабайтными телами на /token
+  app.use("/mcp", express.json({ limit: "50mb" }));
+  app.use(express.json({ limit: "100kb" }));
+  app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
   // Pre-fetch instructions при старте (если есть статические креденшилы).
   // Кеш общий для всех пользователей процесса: это допустимо, только пока
@@ -867,6 +884,10 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         if (check.error === "auth") {
           // Креденшилы перестали приниматься 1С (пароль сменили) —
           // клиент должен пройти авторизацию заново
+          logger.warning(
+            `Учётка не принята 1С при создании MCP-сессии (пароль сменён или учётка заблокирована): ` +
+              `user=${sanitizeForLog(creds.username)} ip=${req.ip ?? "-"}`,
+          );
           res
             .status(401)
             .set("WWW-Authenticate", 'Bearer error="invalid_token"')
@@ -958,15 +979,17 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         }
       };
 
-      await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
-
-      // Транспорт отклонил initialize (например, неверный Accept) и сессия не
-      // зарегистрирована: закрываем сервер, иначе его клиент 1С и открытые им
-      // сеансы 1С остались бы висеть без владельца
-      const registered = transport.sessionId ? sessions.get(transport.sessionId) : undefined;
-      if (registered?.transport !== transport) {
-        await server.close().catch(() => {});
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+      } finally {
+        // Транспорт отклонил initialize (например, неверный Accept) или запрос
+        // оборвался исключением, и сессия не зарегистрирована: закрываем сервер,
+        // иначе его клиент 1С и открытые им сеансы 1С остались бы висеть без владельца
+        const registered = transport.sessionId ? sessions.get(transport.sessionId) : undefined;
+        if (registered?.transport !== transport) {
+          await server.close().catch(() => {});
+        }
       }
       return;
     }
@@ -1091,18 +1114,95 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
     const svc = oauth2Service;
     const limiter = authRateLimiter;
 
-    /** Ключи rate-limit: по логину 1С и (если не отключено) по IP клиента. */
+    const redirectPolicy = createRedirectPolicy(config.oauth2AllowedRedirects, config.publicUrl);
+    if (redirectPolicy.invalidPatterns.length > 0) {
+      logger.warning(
+        `MCP_OAUTH2_ALLOWED_REDIRECTS: значения не разбираются как домен и ни с чем не совпадут: ` +
+          redirectPolicy.invalidPatterns.map((v) => sanitizeForLog(v, 80)).join(", "),
+      );
+    }
+
+    /**
+     * Ключи rate-limit: по логину 1С и (если не отключено) по IP клиента. Логин
+     * без учёта регистра и пробелов по краям: 1С их не различает, и `Bob`/`BOB`
+     * иначе давали бы независимые счётчики.
+     */
+    // Первый ключ — логин: на него ставится резерв попытки (AuthRateLimiter.acquire)
     const rateLimitKeys = (req: Request, username: unknown): string[] => {
-      const keys = [`login:${typeof username === "string" ? username : ""}`];
+      const login = typeof username === "string" ? username.trim().toLowerCase() : "";
+      const keys = [`login:${login}`];
       if (config.authRateLimitByIp) {
         keys.push(`ip:${req.ip ?? "unknown"}`);
       }
       return keys;
     };
 
-    app.get("/.well-known/oauth-protected-resource", (req: Request, res: Response) => {
-      res.json(svc.generatePrmDocument(getPublicUrl(config, req)));
+    /** Кто обращается — для строк журнала безопасности. */
+    const clientForLog = (req: Request): string =>
+      `ip=${req.ip ?? "-"} ua=${sanitizeForLog(req.get("user-agent"), 120)}`;
+
+    /** Отказ по лимиту попыток — тоже событие: идёт перебор или клиент зациклился. */
+    const logRateLimited = (req: Request, username: string, retryAfterMs: number): void => {
+      logger.warning(
+        `Вход отклонён лимитом попыток: user=${sanitizeForLog(username, 80)} ` +
+          `${clientForLog(req)} ручка=${req.path} повтор через ${Math.ceil(retryAfterMs / 1000)}с`,
+      );
+    };
+
+    const logFailedLogin = (req: Request, username: string): void => {
+      logger.warning(
+        `Неудачный вход: user=${sanitizeForLog(username, 80)} ${clientForLog(req)} ` +
+          `ручка=${req.path}`,
+      );
+    };
+
+    /**
+     * Проверяет redirect_uri по политике. Отказ — страница ошибки и WARNING: так
+     * выглядит фишинговая ссылка на страницу входа прокси.
+     */
+    const rejectRedirect = (req: Request, res: Response, redirectUri: string): boolean => {
+      if (redirectPolicy.allows(redirectUri)) return false;
+      const host = redirectHostForLog(redirectUri);
+      logger.warning(
+        `redirect_uri отклонён политикой: ${sanitizeForLog(host, 120)} ${clientForLog(req)} ` +
+          `${req.method} ${req.path}`,
+      );
+      res
+        .status(400)
+        .send(
+          renderErrorPage(
+            "Недопустимый адрес возврата",
+            `Приложение запросило вход с возвратом на ${host}, а этот адрес не разрешён. ` +
+              "Если это ваш MCP-клиент, попросите администратора добавить его домен в MCP_OAUTH2_ALLOWED_REDIRECTS.",
+            config,
+          ),
+        );
+      return true;
+    };
+
+    // Страница входа и ответы /authorize: не встраиваются во фреймы (clickjacking),
+    // не кэшируются и не передают адрес с параметрами OAuth в Referer
+    app.use("/authorize", (_req: Request, res: Response, next: NextFunction) => {
+      res.set({
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+      });
+      next();
     });
+    // Ответы с токенами не кэшируются (RFC 6749 §5.1)
+    app.use("/token", (_req: Request, res: Response, next: NextFunction) => {
+      res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
+      next();
+    });
+
+    const sendPrm = (req: Request, res: Response) => {
+      res.json(svc.generatePrmDocument(getPublicUrl(config, req)));
+    };
+    app.get("/.well-known/oauth-protected-resource", sendPrm);
+    // RFC 9728 §3.1: клиенты сначала ищут метаданные по пути ресурса (/mcp)
+    app.get("/.well-known/oauth-protected-resource/mcp", sendPrm);
 
     app.get("/.well-known/oauth-authorization-server", (req: Request, res: Response) => {
       const baseUrl = getPublicUrl(config, req);
@@ -1147,7 +1247,31 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         }
       }
 
-      logger.info("Client registration: вернули фиксированный client_id='mcp-public-client'");
+      const clientName = sanitizeForLog(
+        typeof body.client_name === "string" ? body.client_name : undefined,
+        80,
+      );
+      const requested: unknown[] = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      const outside = requested.filter(
+        (uri) => typeof uri !== "string" || !redirectPolicy.allows(uri),
+      );
+      if (outside.length > 0) {
+        // Регистрация сама по себе ничего не открывает, но такой клиент получит
+        // отказ на /authorize — а если это фишинг, след останется здесь
+        logger.warning(
+          `Регистрация клиента с redirect_uri вне политики: ` +
+            `${outside
+              .slice(0, 5)
+              .map((u) => sanitizeForLog(redirectHostForLog(String(u)), 120))
+              .join(", ")}` +
+            `${outside.length > 5 ? ` и ещё ${outside.length - 5}` : ""} ` +
+            `client=${clientName} ${clientForLog(req)}`,
+        );
+      }
+      logger.info(
+        `Client registration: вернули фиксированный client_id='mcp-public-client' ` +
+          `client=${clientName} ${clientForLog(req)}`,
+      );
       res.json(clientData);
     });
 
@@ -1188,29 +1312,40 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         return;
       }
 
+      if (rejectRedirect(req, res, redirect_uri)) return;
+
       const qs = new URLSearchParams({
         redirect_uri,
         state: state ?? "",
         code_challenge,
       }).toString();
 
-      res.type("html").send(renderLoginPage(qs, config));
+      res.type("html").send(renderLoginPage(qs, config, redirectHostForLog(redirect_uri)));
     });
 
     app.post("/authorize", async (req: Request, res: Response) => {
-      const { username, password } = req.body;
+      // Без тела формы (не тот Content-Type) body-parser оставляет undefined
+      const { username, password } = (req.body ?? {}) as Record<string, unknown>;
       const { redirect_uri, state, code_challenge } = req.query as Record<string, string>;
 
-      if (!redirect_uri || !code_challenge) {
+      if (
+        !redirect_uri ||
+        !code_challenge ||
+        typeof username !== "string" ||
+        !username ||
+        (password !== undefined && typeof password !== "string")
+      ) {
         res
           .status(400)
           .send(renderErrorPage("Ошибка", "Отсутствуют обязательные параметры", config));
         return;
       }
+      if (rejectRedirect(req, res, redirect_uri)) return;
 
-      const rlKeys = rateLimitKeys(req, username ?? "");
-      const rl = limiter?.check(rlKeys);
+      const rlKeys = rateLimitKeys(req, username);
+      const rl = limiter?.acquire(rlKeys, rlKeys.slice(0, 1));
       if (rl && !rl.allowed) {
+        logRateLimited(req, username, rl.retryAfterMs);
         const retryAfterSec = Math.ceil(rl.retryAfterMs / 1000);
         res
           .status(429)
@@ -1225,10 +1360,20 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         return;
       }
 
-      const result = await validateCreds(username, password ?? "");
+      let result: CredentialValidationResult;
+      try {
+        result = await validateCreds(username, password ?? "");
+        if (!result.valid && result.error === "auth") {
+          limiter?.recordFailure(rlKeys);
+        } else if (result.valid) {
+          limiter?.recordSuccess(rlKeys);
+        }
+      } finally {
+        if (rl?.allowed) rl.release();
+      }
       if (!result.valid) {
         if (result.error === "auth") {
-          limiter?.recordFailure(rlKeys);
+          logFailedLogin(req, username);
         }
         if (result.error === "connection") {
           res
@@ -1251,8 +1396,6 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         return;
       }
 
-      limiter?.recordSuccess(rlKeys);
-
       const code = svc.generateAuthorizationCode(
         username,
         password ?? "",
@@ -1260,19 +1403,28 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         code_challenge,
       );
 
-      const params = new URLSearchParams({ code });
-      if (state) params.set("state", state);
-
-      const redirectUrl = `${redirect_uri}?${params.toString()}`;
+      const redirectUrl = buildRedirectUrl(redirect_uri, state ? { code, state } : { code });
       logger.info(
-        `Authorization code выдан для пользователя ${username}, redirect: ${redirect_uri}`,
+        `Authorization code выдан: user=${sanitizeForLog(username, 80)} ` +
+          `redirect=${sanitizeForLog(redirectHostForLog(redirect_uri), 120)} ${clientForLog(req)}`,
       );
       res.redirect(302, redirectUrl);
     });
 
     app.post("/token", async (req: Request, res: Response) => {
-      const { grant_type, code, redirect_uri, code_verifier, refresh_token, username, password } =
-        req.body;
+      // Без тела (не тот Content-Type) body-parser оставляет undefined; поля — только строки
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const field = (name: string): string | undefined => {
+        const value = body[name];
+        return typeof value === "string" ? value : undefined;
+      };
+      const grant_type = field("grant_type");
+      const code = field("code");
+      const redirect_uri = field("redirect_uri");
+      const code_verifier = field("code_verifier");
+      const refresh_token = field("refresh_token");
+      const username = field("username");
+      const password = field("password");
 
       // Password Grant
       if (grant_type === "password") {
@@ -1285,8 +1437,9 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         }
 
         const rlKeys = rateLimitKeys(req, username);
-        const rl = limiter?.check(rlKeys);
+        const rl = limiter?.acquire(rlKeys, rlKeys.slice(0, 1));
         if (rl && !rl.allowed) {
+          logRateLimited(req, username, rl.retryAfterMs);
           const retryAfterSec = Math.ceil(rl.retryAfterMs / 1000);
           res
             .status(429)
@@ -1298,7 +1451,17 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
           return;
         }
 
-        const credResult = await validateCreds(username, password ?? "");
+        let credResult: CredentialValidationResult;
+        try {
+          credResult = await validateCreds(username, password ?? "");
+          if (!credResult.valid && credResult.error === "auth") {
+            limiter?.recordFailure(rlKeys);
+          } else if (credResult.valid) {
+            limiter?.recordSuccess(rlKeys);
+          }
+        } finally {
+          if (rl?.allowed) rl.release();
+        }
         if (!credResult.valid) {
           if (credResult.error === "connection") {
             res.status(503).json({
@@ -1306,7 +1469,7 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
               error_description: `Unable to connect to 1C: ${describeFailure(credResult) || "unknown error"}`,
             });
           } else {
-            limiter?.recordFailure(rlKeys);
+            logFailedLogin(req, username);
             res.status(400).json({
               error: "invalid_grant",
               error_description: "Invalid username or password",
@@ -1315,11 +1478,11 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
           return;
         }
 
-        limiter?.recordSuccess(rlKeys);
-
         const result = svc.generateTokensFromCredentials(username, password ?? "");
 
-        logger.info(`Password grant выдан для пользователя ${username}`);
+        logger.info(
+          `Password grant выдан: user=${sanitizeForLog(username, 80)} ${clientForLog(req)}`,
+        );
         res.json({
           access_token: result.accessToken,
           token_type: result.tokenType,
@@ -1342,6 +1505,12 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
 
         const result = svc.exchangeCodeForTokens(code, redirect_uri, code_verifier);
         if (!result) {
+          // Повтор кода, чужой redirect_uri или неверный PKCE verifier: так выглядит
+          // попытка воспользоваться перехваченным кодом
+          logger.warning(
+            `Обмен authorization code отклонён: ` +
+              `redirect=${sanitizeForLog(redirectHostForLog(redirect_uri), 120)} ${clientForLog(req)}`,
+          );
           res.status(400).json({
             error: "invalid_grant",
             error_description: "Invalid or expired authorization code",
@@ -1369,7 +1538,7 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
           return;
         }
 
-        const result = svc.refreshTokens(refresh_token);
+        const result = svc.refreshTokens(refresh_token, clientForLog(req));
         if (result.kind !== "ok") {
           // replay (использование после grace-окна) и invalid (нет токена /
           // истек) одинаково возвращают invalid_grant — клиент в обоих
@@ -1397,8 +1566,10 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
       }
 
       res.status(400).json({
-        error: "unsupported_grant_type",
-        error_description: `Grant type '${grant_type}' not supported`,
+        error: grant_type ? "unsupported_grant_type" : "invalid_request",
+        error_description: grant_type
+          ? `Grant type '${sanitizeForLog(grant_type, 40)}' not supported`
+          : "Missing grant_type",
       });
     });
   }
@@ -1414,15 +1585,26 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
     });
   });
 
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    logger.error(`Unhandled error: ${formatError(err)}`);
-    if (res.headersSent) return;
+  app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
     // body-parser и прочие middleware выставляют статус ошибки
     // (например, 413 Payload Too Large) — не подменяем его на 500
     const status = (err as { status?: number }).status ?? 500;
+    const where = `${req.method} ${sanitizeForLog(req.path)} ip=${req.ip ?? "-"}`;
+    if (status >= 500) {
+      logger.error(`Unhandled error (${where})`, err);
+    } else {
+      // Ошибки клиента (битый JSON, слишком большое тело): без стека — сообщение
+      // body-parser может содержать фрагмент тела, в том числе пароль
+      logger.warning(`Отклонён некорректный запрос (${where}): ${status} ${err.name}`);
+    }
+    if (res.headersSent) return;
+    const expose = (err as { expose?: boolean }).expose === true;
     res.status(status).json({
-      error: status === 413 ? "payload_too_large" : "server_error",
-      error_description: err.message || "Internal server error",
+      error:
+        status === 413 ? "payload_too_large" : status >= 500 ? "server_error" : "invalid_request",
+      // Текст внутренней ошибки (TypeError и пр.) наружу не отдаём
+      error_description:
+        status >= 500 ? "Internal server error" : expose ? err.message : "Bad request",
     });
   });
 

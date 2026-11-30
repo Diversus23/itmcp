@@ -200,3 +200,52 @@ describe("AuthRateLimiter", () => {
     expect(limiter.size).toBe(3);
   });
 });
+
+describe("AuthRateLimiter — попытки в полёте", () => {
+  it("acquire резервирует попытку: параллельных проверок не больше лимита", () => {
+    const limiter = makeLimiter({ maxAttempts: 3 });
+    const keys = ["login:victim"];
+    const granted = [];
+    for (let i = 0; i < 10; i++) {
+      const r = limiter.acquire(keys);
+      if (r.allowed) granted.push(r);
+    }
+    expect(granted).toHaveLength(3);
+    const denied = limiter.acquire(keys);
+    expect(denied.allowed).toBe(false);
+    if (!denied.allowed) expect(denied.retryAfterMs).toBeGreaterThan(0);
+  });
+
+  it("release возвращает резерв; повторный release не уменьшает счётчик ниже нуля", () => {
+    const limiter = makeLimiter({ maxAttempts: 1 });
+    const keys = ["login:a"];
+    const first = limiter.acquire(keys);
+    expect(first.allowed).toBe(true);
+    expect(limiter.acquire(keys).allowed).toBe(false);
+    if (first.allowed) {
+      first.release();
+      first.release();
+    }
+    const second = limiter.acquire(keys);
+    expect(second.allowed).toBe(true);
+    expect(limiter.acquire(keys).allowed).toBe(false);
+  });
+
+  it("резерв учитывает уже накопленные неудачи", () => {
+    const limiter = makeLimiter({ maxAttempts: 3 });
+    fail(limiter, ["login:b"], 2);
+    expect(limiter.acquire(["login:b"]).allowed).toBe(true);
+    expect(limiter.acquire(["login:b"]).allowed).toBe(false);
+  });
+
+  it("резерв можно ставить не на все ключи: общий IP не ограничивает одновременные входы разных логинов", () => {
+    const limiter = makeLimiter({ maxAttempts: 2 });
+    const granted = ["a", "b", "c", "d"].map((login) =>
+      limiter.acquire([`login:${login}`, "ip:1.2.3.4"], [`login:${login}`]),
+    );
+    expect(granted.every((r) => r.allowed)).toBe(true);
+    // Блокировка по IP при этом действует
+    fail(limiter, ["ip:1.2.3.4"], 2);
+    expect(limiter.acquire(["login:e", "ip:1.2.3.4"], ["login:e"]).allowed).toBe(false);
+  });
+});

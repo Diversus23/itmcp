@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
-import { createLogger, formatError } from "./logger.js";
+import { createLogger, sanitizeForLog } from "./logger.js";
 
 const logger = createLogger("onec-client");
 
@@ -125,14 +125,14 @@ export class OneCConnectionError extends OneCRequestError {
 }
 
 /**
- * Текст ошибки для пользователя: сводка и подсказка. Для чужих ошибок —
- * как раньше, со стеком.
+ * Текст ошибки для пользователя: сводка и подсказка. Для чужих ошибок — только
+ * сообщение: стек с путями сборки уходит в лог, а не MCP-клиенту.
  */
 export function formatOneCError(err: unknown): string {
   if (err instanceof OneCRequestError) {
     return err.hint ? `${err.message}. ${err.hint}` : err.message;
   }
-  return formatError(err);
+  return err instanceof Error ? err.message : String(err);
 }
 
 function hintForHttpStatus(status: number, iisModule: string | undefined): string | undefined {
@@ -540,11 +540,12 @@ export class OneCClient {
 
   /**
    * Возврат места. `cookie` — значение из Set-Cookie ответа, `dead` — 1С ответила,
-   * что сеанса нет, `ok` — запрос успешен (2xx).
+   * что сеанса нет, `ok` — запрос успешен (2xx), `broken` — ответа нет (таймаут,
+   * обрыв): 1С, возможно, ещё исполняет запрос в этом сеансе.
    */
   private releaseSlot(
     slot: SessionSlot,
-    outcome: { cookie?: string; dead?: boolean; ok?: boolean },
+    outcome: { cookie?: string; dead?: boolean; ok?: boolean; broken?: string },
   ): void {
     if (slot.kind === "start") {
       this.opening--;
@@ -570,7 +571,15 @@ export class OneCClient {
     } else if (slot.kind === "session") {
       const session = slot.session;
       session.busy = false;
-      if (outcome.dead) {
+      if (outcome.broken) {
+        // 1С исполняет запросы сеанса последовательно: следующий вызов в этом
+        // сеансе встал бы в очередь за зависшим и тоже упал по таймауту
+        logger.warning(
+          `Сеанс 1С выведен из пула после сбоя запроса (${outcome.broken}): ` +
+            `user=${this.login} сеанс=${session.tag}`,
+        );
+        this.retire(session, "сбой запроса");
+      } else if (outcome.dead) {
         this.removeSession(session);
         // Свободные сеансы, простаивающие не меньше потерянного, скорее всего
         // истекли вместе с ним: закрываем их, а не раздаём следующим запросам
@@ -595,10 +604,16 @@ export class OneCClient {
 
   private switchToUnmanaged(): void {
     if (this.mode === "unmanaged") return;
+    const wasManaged = this.mode === "managed";
     this.mode = "unmanaged";
-    logger.debug(
-      `1С не выдала сеанс на IBSession: start — работа без управления сеансами: user=${this.login}`,
-    );
+    // Первое определение режима — норма для AutoUse; уход из managed значит, что
+    // публикацию перевели из reuseSessions=use на лету — это стоит видеть в логе
+    const message = `1С не выдала сеанс на IBSession: start — работа без управления сеансами: user=${this.login}`;
+    if (wasManaged) {
+      logger.info(`${message} (публикация перестала выдавать сеансы)`);
+    } else {
+      logger.debug(message);
+    }
     for (const session of [...this.sessions]) {
       if (!session.busy) this.retire(session, "публикация без управления сеансами");
     }
@@ -686,7 +701,12 @@ export class OneCClient {
   ): Promise<T> {
     const slot = await this.acquireSlot(forceStart);
     let released = false;
-    const release = (outcome: { cookie?: string; dead?: boolean; ok?: boolean }) => {
+    const release = (outcome: {
+      cookie?: string;
+      dead?: boolean;
+      ok?: boolean;
+      broken?: string;
+    }) => {
       if (released) return;
       released = true;
       this.releaseSlot(slot, outcome);
@@ -709,7 +729,7 @@ export class OneCClient {
         bodyTimeout: this.timeout,
       });
     } catch (e) {
-      release({});
+      release({ broken: networkErrorCode(e) ?? (e instanceof Error ? e.name : "ошибка") });
       throw this.toConnectionError(e, path);
     }
 
@@ -739,6 +759,16 @@ export class OneCClient {
         throw this.toHttpError(response.statusCode, errorBody, noSession);
       }
       release({ cookie });
+      if (
+        (response.statusCode === 401 || response.statusCode === 403) &&
+        path !== this.healthPath
+      ) {
+        // На рабочем запросе (не проверке входа): пароль сменили или учётку
+        // заблокировали, пока токен ещё жив
+        logger.warning(
+          `1С отказала в доступе на рабочем запросе: user=${this.login} HTTP ${response.statusCode}`,
+        );
+      }
       throw this.toHttpError(response.statusCode, errorBody);
     }
 
@@ -1025,6 +1055,16 @@ export class OneCClient {
     destPath?: string,
     allowedDir?: string,
   ): Promise<{ path: string; size: number; mimeType: string; filename: string }> {
+    // Идентификатор — один сегмент пути: «.», «..» и разделители вывели бы запрос
+    // за пределы /files, если веб-сервер перед 1С декодирует %2F
+    if (
+      typeof fileRefId !== "string" ||
+      !fileRefId ||
+      /^\.+$/.test(fileRefId) ||
+      /[/\\]/.test(fileRefId)
+    ) {
+      throw new Error(`Недопустимый file_id: ${sanitizeForLog(String(fileRefId), 80)}`);
+    }
     const filePath = `${this.rpcPath.replace(/\/rpc$/, "")}/files/${encodeURIComponent(fileRefId)}`;
 
     logger.debug(`Скачивание файла: ${fileRefId}`);

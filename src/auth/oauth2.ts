@@ -15,7 +15,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createLogger } from "../logger.js";
+import { createLogger, sanitizeForLog } from "../logger.js";
+import { redirectHostForLog } from "./redirect-policy.js";
 
 const logger = createLogger("oauth2");
 
@@ -220,7 +221,8 @@ export class OAuth2Store {
     const data = this.authCodes.get(code);
     this.authCodes.delete(code); // одноразовый
     if (data && data.exp < Date.now()) {
-      logger.debug(`Authorization code истек: ${code}`);
+      // Сам код в лог не пишется: до истечения он обменивается на токены
+      logger.debug(`Authorization code истек для ${data.login}`);
       return undefined;
     }
     return data;
@@ -686,7 +688,8 @@ export class OAuth2Service {
 
     if (codeData.redirectUri !== redirectUri) {
       logger.warning(
-        `Несовпадение redirect_uri: ожидался ${codeData.redirectUri}, получен ${redirectUri}`,
+        `Несовпадение redirect_uri для ${codeData.login}: ожидался ${redirectHostForLog(codeData.redirectUri)}, ` +
+          `получен ${sanitizeForLog(redirectHostForLog(redirectUri), 120)}`,
       );
       return undefined;
     }
@@ -711,7 +714,12 @@ export class OAuth2Service {
    * 3. Если токен использован давно (>= graceWindow) — отзываем всю семью
    *    и возвращаем `replay` (возможная replay-атака).
    */
-  refreshTokens(refreshToken: string): RefreshResult {
+  /**
+   * `client` — кто обращается (ip, User-Agent), только для журнала: повторное
+   * использование refresh-токена с чужого адреса — признак его утечки.
+   */
+  refreshTokens(refreshToken: string, client = ""): RefreshResult {
+    const from = client ? ` ${client}` : "";
     // Кандидаты на новые токены готовим заранее — claim атомарно сохранит
     // их в Store, если токен окажется свежим.
     const candidateAccess = randomBytes(32).toString("base64url");
@@ -726,14 +734,14 @@ export class OAuth2Service {
     );
 
     if (claim.kind === "missing") {
-      logger.warning("Недействительный или истекший refresh token");
+      logger.warning(`Недействительный или истекший refresh token${from}`);
       return { kind: "invalid" };
     }
 
     if (claim.kind === "consumed-replay-stale") {
       if (this.revokeFamilyOnReuse) {
         logger.warning(
-          `Refresh token replay после grace-window для ${claim.login} — отзыв семьи ${claim.family}`,
+          `Refresh token replay после grace-window для ${claim.login} — отзыв семьи ${claim.family}${from}`,
         );
         this.store.revokeFamily(claim.family);
         return { kind: "replay" };
@@ -748,13 +756,13 @@ export class OAuth2Service {
         );
         if (reply) {
           logger.info(
-            `Refresh token использован повторно после grace-window (${Math.round(claim.sinceConsumedMs / 1000)}с) — опоздавшая сессия ${claim.login} догнана до актуальной пары`,
+            `Refresh token использован повторно после grace-window (${Math.round(claim.sinceConsumedMs / 1000)}с) — опоздавшая сессия ${claim.login} догнана до актуальной пары${from}`,
           );
           return reply;
         }
       }
       logger.warning(
-        `Refresh token использован повторно после grace-window для ${claim.login} (family=${claim.family}), актуальной пары нет — отказ без отзыва семьи`,
+        `Refresh token использован повторно после grace-window для ${claim.login} (family=${claim.family}), актуальной пары нет — отказ без отзыва семьи${from}`,
       );
       return { kind: "invalid" };
     }
@@ -774,7 +782,7 @@ export class OAuth2Service {
         return { kind: "invalid" };
       }
       logger.info(
-        `Refresh token использован повторно в grace-window (${claim.sinceConsumedMs}ms) — идемпотентный ответ для ${claim.login}`,
+        `Refresh token использован повторно в grace-window (${claim.sinceConsumedMs}ms) — идемпотентный ответ для ${claim.login}${from}`,
       );
       return reply;
     }
