@@ -1,12 +1,23 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   OneCClient,
   OneCConnectionError,
   OneCHttpError,
   formatOneCError,
 } from "../src/onec-client.js";
+import { setLogLevel } from "../src/logger.js";
+import {
+  startOneCMock,
+  mockCookieValue,
+  SESSION_GONE_404,
+  SESSION_GONE_500_POST,
+  type OneCMock,
+} from "./onec-mock.js";
 
 interface MockResponse {
   status: number;
@@ -391,5 +402,341 @@ describe("OneCClient — подсказки к ошибкам", () => {
   it("formatOneCError для чужих ошибок возвращает стек как раньше", () => {
     const e = new Error("boom");
     expect(formatOneCError(e)).toBe(e.stack);
+  });
+});
+
+// =============================================
+// Сеансы 1С: IBSession / cookie ibsession
+// =============================================
+
+describe("OneCClient — сеансы 1С (IBSession)", () => {
+  let mock: OneCMock;
+
+  afterEach(async () => {
+    await mock?.close();
+  });
+
+  const rpcRequests = () => mock.requests.filter((r) => r.path.endsWith("/rpc"));
+
+  it("autouse: первый запрос несёт IBSession: start, дальше запросы как раньше — без IBSession и cookie", async () => {
+    mock = await startOneCMock("autouse");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    await client.callRpc("tools/list");
+    await client.callRpc("tools/list");
+    await client.close();
+
+    expect(mock.requests).toHaveLength(3); // ни пробных, ни finish-запросов
+    const [first, ...rest] = mock.requests;
+    expect(first.ibsession).toBe("start");
+    for (const r of rest) {
+      expect(r.ibsession).toBeUndefined();
+      expect(r.cookie).toBeUndefined();
+    }
+  });
+
+  it("use: сеанс открывается start, дальше запросы несут cookie, close() завершает сеанс finish", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    await client.callRpc("tools/list");
+    expect(mock.sessions.size).toBe(1);
+    const [cookie] = [...mock.sessions.keys()];
+
+    await client.close();
+
+    const [first, second, finish] = mock.requests;
+    expect(first.ibsession).toBe("start");
+    expect(mockCookieValue(second)).toBe(cookie);
+    expect(second.ibsession).toBeUndefined();
+    expect(finish.ibsession).toBe("finish");
+    expect(mockCookieValue(finish)).toBe(cookie);
+    expect(mock.sessions.size).toBe(0);
+  });
+
+  it("use: истёкший сеанс (SeanceContextException, на POST — 500) — один повтор с новым сеансом, вызов исполнен один раз", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    const [cookie] = [...mock.sessions.keys()];
+    mock.killSession(cookie);
+
+    const before = mock.rpcExecutions;
+    const result = await client.callTool("whoami", {});
+    expect(result.isError).toBe(false);
+    expect(mock.rpcExecutions - before).toBe(1);
+
+    const last2 = rpcRequests().slice(-2);
+    expect(last2[0].status).toBe(500); // POST: реальная 1С отвечает 500, не 404
+    expect(last2[1].ibsession).toBe("start");
+    expect(mockCookieValue(last2[1])).toBeUndefined(); // start без cookie мёртвого сеанса
+    await client.close();
+  });
+
+  it("use: неизвестный сеанс (400 без заголовка управления) — один повтор с новым сеансом", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    const [cookie] = [...mock.sessions.keys()];
+    mock.forgetSession(cookie);
+
+    await expect(client.callRpc("tools/list")).resolves.toBeDefined();
+    const last2 = rpcRequests().slice(-2);
+    expect(last2[0].status).toBe(400);
+    expect(last2[1].ibsession).toBe("start");
+    await client.close();
+  });
+
+  it("повтор не зацикливается: вторая подряд потеря сеанса уходит наверх с понятной подсказкой", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list"); // сеанс открыт
+    // Дальше 1С на любой вызов отвечает «сеанса нет»: и в живом сеансе, и в новом
+    mock.forceRpc = { status: 404, body: SESSION_GONE_404, contentType: "application/json" };
+    const before = rpcRequests().length;
+    const err = (await client.callRpc("tools/list").catch((e: unknown) => e)) as OneCHttpError;
+    expect(err).toBeInstanceOf(OneCHttpError);
+    expect(err.statusCode).toBe(404);
+    const attempts = rpcRequests().slice(before);
+    expect(attempts).toHaveLength(2); // попытка в сеансе + один повтор со start, без третьей
+    expect(attempts[1].ibsession).toBe("start");
+    expect(err.message).toContain("Сеанс отсутствует или удален");
+    expect(err.hint).not.toMatch(/MCP_ONEC_SERVICE_ROOT/);
+    expect(err.hint).toMatch(/сеанс/i);
+    await client.close();
+  });
+
+  it("пул > 1: после простоя все сеансы мертвы — повтор открывает новый, а не берёт другой мёртвый", async () => {
+    mock = await startOneCMock("use");
+    mock.delayMs = 50;
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 5000, { poolSize: 3 });
+    await Promise.all([
+      client.callRpc("tools/list"),
+      client.callRpc("tools/list"),
+      client.callRpc("tools/list"),
+    ]);
+    expect(mock.sessions.size).toBe(3);
+    mock.delayMs = 0;
+    for (const value of [...mock.sessions.keys()]) mock.killSession(value);
+
+    const before = rpcRequests().length;
+    await expect(client.callTool("whoami", {})).resolves.toMatchObject({ isError: false });
+    const attempts = rpcRequests().slice(before);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1].ibsession).toBe("start");
+    await client.close();
+  });
+
+  it("«сеанс завершён» без cookie (AutoUse) не повторяется: обработчик мог уже отработать", async () => {
+    mock = await startOneCMock("autouse");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list"); // 1С не выдала cookie — клиент без сеансов
+    mock.forceRpc = { status: 500, body: SESSION_GONE_500_POST, contentType: "application/json" };
+    const before = rpcRequests().length;
+    const err = (await client.callRpc("tools/list").catch((e: unknown) => e)) as OneCHttpError;
+    expect(err).toBeInstanceOf(OneCHttpError);
+    expect(err.statusCode).toBe(500);
+    const attempts = rpcRequests().slice(before);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].ibsession).toBeUndefined(); // слот без сеанса, не start
+    await client.close();
+  });
+
+  it("404 без сигнатуры сеанса не повторяется и сохраняет подсказку про HTTP-сервис", async () => {
+    mock = await startOneCMock("autouse");
+    mock.forceRpc = { status: 404, body: "", contentType: "text/plain" };
+    const client = new OneCClient(mock.url, "alice", "pa");
+    const err = (await client.callRpc("tools/list").catch((e: unknown) => e)) as OneCHttpError;
+    expect(err.statusCode).toBe(404);
+    expect(rpcRequests()).toHaveLength(1);
+    expect(err.hint).toMatch(/MCP_ONEC_SERVICE_ROOT/);
+    await client.close();
+  });
+
+  it("сервис перевели в use на лету: клиент без сеансов переходит на сеансы с одним повтором", async () => {
+    mock = await startOneCMock("autouse");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    await client.callRpc("tools/list");
+    mock.mode = "use";
+
+    const before = mock.rpcExecutions;
+    await client.callRpc("tools/list");
+    expect(mock.rpcExecutions - before).toBe(1);
+    const last2 = rpcRequests().slice(-2);
+    expect(last2[0].status).toBe(400);
+    expect(last2[1].ibsession).toBe("start");
+
+    await client.callRpc("tools/list");
+    expect(mockCookieValue(rpcRequests().at(-1)!)).toBeDefined();
+    await client.close();
+  });
+
+  it("401 на start не переводит клиента в режим без сеансов", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "", "");
+    await expect(client.callRpc("tools/list")).rejects.toBeInstanceOf(OneCHttpError);
+    await expect(client.callRpc("tools/list")).rejects.toBeInstanceOf(OneCHttpError);
+    expect(rpcRequests().every((r) => r.ibsession === "start")).toBe(true);
+    await client.close();
+  });
+
+  it("пул: параллельные вызовы занимают не больше poolSize сеансов и все завершаются", async () => {
+    mock = await startOneCMock("use");
+    mock.delayMs = 60;
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 5000, { poolSize: 2 });
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => client.callTool("whoami", {})),
+    );
+    expect(results.every((r) => !r.isError)).toBe(true);
+    const starts = rpcRequests().filter((r) => r.ibsession === "start");
+    expect(starts).toHaveLength(2);
+    expect(mock.sessions.size).toBe(2);
+    await client.close();
+    expect(mock.sessions.size).toBe(0);
+  });
+
+  it("максимальный срок: старый сеанс закрывается finish, следующий запрос открывает новый", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 5000, { maxAgeMs: 50 });
+    await client.callRpc("tools/list");
+    const [oldCookie] = [...mock.sessions.keys()];
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await client.callRpc("tools/list");
+    expect(rpcRequests().at(-1)!.ibsession).toBe("start");
+
+    // finish старого сеанса уходит в фоне; close() дожидается фоновых закрытий
+    await client.close();
+    const finishes = mock.requests.filter((r) => r.ibsession === "finish");
+    expect(finishes.map((r) => mockCookieValue(r))).toContain(oldCookie);
+    expect(mock.sessions.has(oldCookie)).toBe(false);
+  });
+
+  it("close() при запросе в полёте: запрос завершается, затем finish", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    mock.delayMs = 100;
+    const inFlight = client.callTool("whoami", {});
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const closing = client.close();
+    await expect(inFlight).resolves.toMatchObject({ isError: false });
+    await closing;
+
+    const call = rpcRequests().at(-1)!;
+    const finish = mock.requests.find((r) => r.ibsession === "finish")!;
+    expect(finish).toBeDefined();
+    expect(finish.startedAt).toBeGreaterThanOrEqual(call.finishedAt);
+    await expect(client.callRpc("tools/list")).rejects.toThrow(/закрыт/);
+  });
+
+  it("таймаут запроса не повторяется", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa", "mcp", 150);
+    await client.callRpc("tools/list");
+    mock.delayMs = 3000;
+    const err = await client.callRpc("tools/list").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OneCConnectionError);
+    expect(rpcRequests()).toHaveLength(2);
+    mock.delayMs = 0;
+    await client.close();
+  });
+
+  it("MCP_ONEC_SESSION_MANAGEMENT=off: заголовков сеанса нет; сервису в use нужна подсказка", async () => {
+    mock = await startOneCMock("autouse");
+    const off = new OneCClient(mock.url, "alice", "pa", "mcp", 5000, { management: "off" });
+    await off.callRpc("tools/list");
+    await off.callRpc("tools/list");
+    expect(mock.requests.every((r) => r.ibsession === undefined && r.cookie === undefined)).toBe(
+      true,
+    );
+
+    mock.mode = "use";
+    const err = (await off.callRpc("tools/list").catch((e: unknown) => e)) as OneCHttpError;
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("Не указан заголовок управления сеансами");
+    expect(err.hint).toMatch(/MCP_ONEC_SESSION_MANAGEMENT/);
+    await off.close();
+  });
+
+  it("сеансы двух учёток не пересекаются: каждый запрос исполнен под своей учёткой", async () => {
+    mock = await startOneCMock("use");
+    const alice = new OneCClient(mock.url, "alice", "pa", "mcp", 5000, { poolSize: 2 });
+    const bob = new OneCClient(mock.url, "bob", "pb", "mcp", 5000, { poolSize: 2 });
+    const calls = Array.from({ length: 8 }, (_, i) =>
+      (i % 2 ? bob : alice).callTool("whoami", {}).then((r) => ({ i, text: r.content[0]?.text })),
+    );
+    for (const { i, text } of await Promise.all(calls)) {
+      expect(text).toBe(`served-as:${i % 2 ? "bob" : "alice"}`);
+    }
+    for (const r of rpcRequests()) {
+      const value = mockCookieValue(r);
+      const authUser = Buffer.from((r.auth ?? "Basic ").slice(6), "base64")
+        .toString("utf8")
+        .split(":")[0];
+      if (value) expect(r.servedAs).toBe(authUser);
+    }
+    await alice.close();
+    await bob.close();
+  });
+
+  it("cookie сеанса не попадает в лог", async () => {
+    mock = await startOneCMock("use");
+    setLogLevel("DEBUG");
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const password = "secret-pass-54293";
+      const client = new OneCClient(mock.url, "alice", password);
+      await client.callRpc("tools/list");
+      const cookies = [...mock.sessions.keys()];
+      mock.killSession(cookies[0]);
+      await client.callRpc("tools/list"); // ветка «сеанс завершён» с повтором
+      cookies.push(...mock.sessions.keys());
+      mock.forceRpc = { status: 500, body: "boom", contentType: "text/plain" };
+      await client.callRpc("tools/list").catch(() => undefined); // ветка ошибки 1С
+      mock.forceRpc = undefined;
+      await client.close();
+      const log = spy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(log).toContain("alice");
+      expect(log).toContain("повторяется с новым сеансом");
+      for (const value of cookies) expect(log).not.toContain(value);
+      expect(log).not.toContain(password);
+      expect(log).not.toContain(Buffer.from(`alice:${password}`).toString("base64"));
+    } finally {
+      spy.mockRestore();
+      setLogLevel("ERROR");
+    }
+  });
+
+  it("checkHealth в use открывает сеанс сам, без лишних запросов", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await expect(client.checkHealth()).resolves.toBe(true);
+    await client.close();
+    expect(mock.requests.map((r) => r.ibsession)).toEqual(["start", "finish"]);
+  });
+
+  it("downloadFile несёт cookie сеанса и восстанавливается после потери сеанса", async () => {
+    mock = await startOneCMock("use");
+    const client = new OneCClient(mock.url, "alice", "pa");
+    await client.callRpc("tools/list");
+    const [cookie] = [...mock.sessions.keys()];
+    const dir = await mkdtemp(join(tmpdir(), "onec-dl-"));
+    try {
+      const first = await client.downloadFile("ref_files_1", undefined, dir);
+      expect(first.size).toBe(4);
+      const dl = mock.requests.filter((r) => r.path.includes("/files/"));
+      expect(mockCookieValue(dl[0])).toBe(cookie);
+
+      mock.killSession(cookie);
+      const second = await client.downloadFile("ref_files_2", undefined, dir);
+      expect(second.size).toBe(4);
+      const dl2 = mock.requests.filter((r) => r.path.includes("/files/"));
+      expect(dl2.at(-2)!.status).toBe(404);
+      expect(dl2.at(-1)!.ibsession).toBe("start");
+    } finally {
+      await client.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

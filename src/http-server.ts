@@ -6,7 +6,7 @@
  * из @modelcontextprotocol/node (см. docs/migration.md в SDK).
  */
 
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,11 +14,11 @@ import express, { type Request, type Response, type NextFunction } from "express
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createMCPProxyServer, prefetchInstructions } from "./mcp-proxy.js";
+import { createMCPProxyServer, onecSessionOptions, prefetchInstructions } from "./mcp-proxy.js";
 import { OneCClient, OneCHttpError, OneCRequestError, formatOneCError } from "./onec-client.js";
 import { AuthRateLimiter, OAuth2Service, OAuth2Store } from "./auth/index.js";
 import type { Config } from "./config.js";
-import { createLogger, formatError } from "./logger.js";
+import { createLogger, formatError, sanitizeForLog, shortSessionId } from "./logger.js";
 
 const logger = createLogger("http-server");
 
@@ -27,6 +27,13 @@ const logger = createLogger("http-server");
 const SESSION_CLEANUP_INTERVAL_MS = 60 * 1000; // максимальный интервал проверки TTL
 
 const OAUTH2_SNAPSHOT_INTERVAL_MS = 30_000; // периодическая запись OAuth2-снапшота
+
+/**
+ * Сколько остановка ждёт завершения сеансов 1С (IBSession: finish). Клиент
+ * сначала дожидается запросов в полёте (до MCP_ONEC_TIMEOUT), а Docker убивает
+ * процесс через 10 с после SIGTERM: ждём ограниченно, остальное истечёт само.
+ */
+const CLIENT_CLOSE_WAIT_MS = 5_000;
 
 const CRED_CACHE_TTL_MS = 10_000; // успешный health-check / auth-failure
 const CRED_CACHE_CONNECTION_ERROR_TTL_MS = 2_000; // короткий TTL для сетевых ошибок
@@ -40,6 +47,26 @@ interface SessionEntry {
   lastActivity: number;
   /** Открытые HTTP-ответы (SSE-стримы и длинные POST); пока > 0 — сессия активна. */
   activeStreams: number;
+  /**
+   * Владелец сессии — ключ учётки 1С, под которой она создана (HMAC от
+   * login:password). Сессия обслуживает только запросы с токеном этой же учётки:
+   * иначе запрос одного пользователя ушёл бы в 1С под учёткой другого.
+   */
+  ownerKey: Buffer;
+  /** Логин владельца — только для логов. */
+  ownerLogin: string;
+  createdAt: number;
+  /** Обслуженные HTTP-запросы владельца — для лога закрытия. */
+  requests: number;
+}
+
+/** Почему закрыта MCP-сессия — для лога. */
+type SessionCloseReason = "ttl" | "evicted" | "delete" | "transport" | "shutdown";
+
+/** Учётка 1С, от имени которой пришёл запрос, в виде ключа владельца сессии. */
+interface RequestOwner {
+  key: Buffer;
+  login: string;
 }
 
 /**
@@ -79,6 +106,38 @@ function describeFailure(result: CredentialValidationResult): string {
 }
 
 /**
+ * Ключ учётки 1С: HMAC-SHA256(login + ":" + password) с разовой солью на время
+ * жизни процесса. Пароль в чистом виде в мапах не хранится и из ключа не
+ * восстанавливается. Это идентификатор, а не хранилище паролей: KDF не нужен.
+ */
+function createCredentialHasher(): (login: string, password: string) => Buffer {
+  // Соль живёт только в памяти процесса и не персистится.
+  const salt = randomBytes(32);
+  return (login, password) => createHmac("sha256", salt).update(`${login}:${password}`).digest();
+}
+
+/** Путь запроса без percent-кодирования: `/%6Dcp` → `/mcp`. */
+function decodedPath(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Защищён ли путь токеном: `/mcp` в любом регистре и кодировке, с подпутями. */
+export function isMcpPath(path: string): boolean {
+  return decodedPath(path).toLowerCase().startsWith("/mcp");
+}
+
+/** Метод JSON-RPC из тела запроса — для лога. */
+function rpcMethodOf(body: unknown): string {
+  if (Array.isArray(body)) return "batch";
+  const method = (body as { method?: unknown } | undefined)?.method;
+  return typeof method === "string" ? sanitizeForLog(method, 80) : "-";
+}
+
+/**
  * Валидация креденшилов через health-check 1С (используя OneCClient).
  *
  * Различает ошибку авторизации (HTTP 401/403) от ошибки подключения
@@ -95,6 +154,7 @@ async function validateOneCCredentials(
     password,
     config.onecServiceRoot,
     config.onecTimeout,
+    onecSessionOptions(config),
   );
   try {
     await client.checkHealth();
@@ -135,11 +195,10 @@ async function validateOneCCredentials(
  */
 function createCachedValidator(config: Config) {
   const cache = new Map<string, { result: CredentialValidationResult; exp: number }>();
-  // Соль живёт только в памяти процесса и не персистится.
-  const keySalt = randomBytes(32);
+  const credentialKey = createCredentialHasher();
 
   return async (username: string, password: string): Promise<CredentialValidationResult> => {
-    const key = createHmac("sha256", keySalt).update(`${username}:${password}`).digest("hex");
+    const key = credentialKey(username, password).toString("hex");
     const now = Date.now();
     const cached = cache.get(key);
 
@@ -392,16 +451,16 @@ function renderErrorPage(title: string, message: string, config: Config, details
 // --- Bearer-токен middleware ---
 
 function createBearerMiddleware(config: Config, oauth2Service: OAuth2Service | null) {
-  const protectedPaths = ["/mcp"];
-
   return (req: Request, res: Response, next: NextFunction): void => {
     if (config.authMode !== "oauth2") {
       next();
       return;
     }
 
-    const isProtected = protectedPaths.some((p) => req.path.startsWith(p));
-    if (!isProtected) {
+    // Маршруты Express по умолчанию не различают регистр, а путь может прийти
+    // percent-кодированным: сравниваем без учёта регистра и кодирования, иначе
+    // POST /MCP проходил мимо проверки токена прямо в обработчик /mcp
+    if (!isMcpPath(req.path)) {
       next();
       return;
     }
@@ -447,6 +506,12 @@ export interface HttpAppHandle {
 export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
   // Состояние сервера — инкапсулировано в функции
   const sessions = new Map<string, SessionEntry>();
+  /** Закрывающиеся клиенты 1С: dispose ждёт завершения их сеансов 1С (finish). */
+  const clientClosings = new Set<Promise<void>>();
+  const trackClientClosing = (closing: Promise<void>): void => {
+    const tracked = closing.catch(() => {}).finally(() => clientClosings.delete(tracked));
+    clientClosings.add(tracked);
+  };
 
   /**
    * Регистрирует HTTP-ответ как активность сессии на всё время его жизни.
@@ -467,6 +532,29 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
     res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
   }
 
+  /**
+   * Закрывает сессию: убирает из реестра, пишет итог в лог и закрывает транспорт.
+   * Сессия, уже убранная из реестра, повторно не закрывается и не логируется.
+   */
+  async function closeSession(
+    id: string,
+    entry: SessionEntry,
+    reason: SessionCloseReason,
+  ): Promise<void> {
+    if (sessions.get(id) !== entry) return;
+    sessions.delete(id);
+    logSessionClosed(id, entry, reason);
+    await entry.transport.close().catch(() => {});
+  }
+
+  function logSessionClosed(id: string, entry: SessionEntry, reason: SessionCloseReason): void {
+    const seconds = Math.round((Date.now() - entry.createdAt) / 1000);
+    logger.info(
+      `MCP-сессия закрыта: sid=${shortSessionId(id)} user=${entry.ownerLogin} ` +
+        `причина=${reason} длительность=${seconds}с запросов=${entry.requests}`,
+    );
+  }
+
   // Интервал проверки TTL: не реже четверти TTL (важно для коротких TTL),
   // но не чаще предела в 60 сек
   const sweepIntervalMs = Math.min(
@@ -484,8 +572,7 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         continue;
       }
       if (now - entry.lastActivity > config.sessionTtlMs) {
-        entry.transport.close().catch(() => {});
-        sessions.delete(id);
+        void closeSession(id, entry, "ttl");
         cleaned++;
       }
     }
@@ -496,6 +583,10 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
   }, sweepIntervalMs);
 
   const app = express();
+
+  // Пути различают регистр: /MCP не совпадает с маршрутом /mcp. Это второй
+  // рубеж к проверке токена, которая сама сравнивает путь без учёта регистра
+  app.set("case sensitive routing", true);
 
   // За reverse proxy req.ip должен браться из X-Forwarded-For, иначе
   // rate limiting по IP будет видеть только адрес прокси
@@ -537,8 +628,9 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
       logged = true;
       const sid = req.headers["mcp-session-id"];
       const line =
-        `${req.method} ${req.path} ${res.statusCode} ${Date.now() - start}ms ` +
-        `ip=${req.ip ?? "-"}${sid ? ` session=${String(sid)}` : ""}`;
+        `${req.method} ${sanitizeForLog(req.path)} ${res.statusCode} ${Date.now() - start}ms ` +
+        `ip=${req.ip ?? "-"}${sid ? ` session=${shortSessionId(String(sid))}` : ""}` +
+        `${req.onecLogin ? ` user=${req.onecLogin}` : ""}`;
       if (res.statusCode >= 400) {
         logger.warning(line);
       } else {
@@ -659,7 +751,11 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
   // Bearer middleware
   app.use(createBearerMiddleware(config, oauth2Service));
 
-  // Pre-fetch instructions при старте (если есть статические креденшилы)
+  // Pre-fetch instructions при старте (если есть статические креденшилы).
+  // Кеш общий для всех пользователей процесса: это допустимо, только пока
+  // instructions от 1С не зависят от пользователя (MCPСервер.ПолучитьТекстИнструкций
+  // собирает их из конвенций и глобальных констант). Пользовательские данные в
+  // instructions сделали бы этот кеш утечкой между пользователями.
   let cachedInstructions = await prefetchInstructions(config);
 
   // --- Определяем креды для per-session MCP ---
@@ -680,24 +776,86 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
     };
   }
 
+  // --- Владелец MCP-сессии ---
+
+  const ownerKeyOf = createCredentialHasher();
+
+  function requestOwner(req: Request): RequestOwner {
+    const creds = getSessionCredentials(req);
+    return { key: ownerKeyOf(creds.username, creds.password), login: creds.username };
+  }
+
+  function isOwner(entry: SessionEntry, owner: RequestOwner): boolean {
+    return entry.ownerKey.length === owner.key.length && timingSafeEqual(entry.ownerKey, owner.key);
+  }
+
+  /**
+   * Запрос с токеном одной учётки к MCP-сессии, созданной под другой. Так ведёт
+   * себя клиент, который делит одну MCP-сессию между пользователями (общий
+   * коннектор рабочего пространства); без проверки владельца запрос ушёл бы в 1С
+   * под чужой учёткой. Сессия запрос не обслуживает, факт пишется в WARNING.
+   */
+  function logForeignSession(
+    req: Request,
+    sessionId: string,
+    entry: SessionEntry,
+    owner: RequestOwner,
+    action: string,
+  ): void {
+    logger.warning(
+      `Запрос к чужой MCP-сессии: ${action}. sid=${shortSessionId(sessionId)} ` +
+        `владелец=${entry.ownerLogin} токен=${owner.login} ip=${req.ip ?? "-"} ` +
+        `http=${req.method} rpc=${rpcMethodOf(req.body)}`,
+    );
+  }
+
+  /**
+   * Второй рубеж к bearer-middleware: в режиме oauth2 маршрут /mcp не
+   * обслуживает запрос, для которого не установлена учётка из токена.
+   */
+  function requireMcpAuth(req: Request, res: Response, next: NextFunction): void {
+    if (config.authMode === "oauth2" && req.onecLogin === undefined) {
+      res
+        .status(401)
+        .set("WWW-Authenticate", 'Bearer error="invalid_token"')
+        .json({ error: "invalid_token" });
+      return;
+    }
+    next();
+  }
+
   // =============================================
   // Streamable HTTP транспорт на /mcp
   // =============================================
 
-  app.post("/mcp", async (req: Request, res: Response) => {
+  app.post("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    const owner = requestOwner(req);
 
-    // Существующая сессия
+    // Существующая сессия — только для её владельца. Проверка стоит до
+    // trackResponse: чужой запрос не продлевает TTL и не влияет на вытеснение
     const existing = sessionId ? sessions.get(sessionId) : undefined;
-    if (existing) {
-      trackResponse(existing, res);
-      await existing.transport.handleRequest(req, res, req.body);
-      return;
+    if (existing && sessionId) {
+      if (isOwner(existing, owner)) {
+        existing.requests++;
+        trackResponse(existing, res);
+        await existing.transport.handleRequest(req, res, req.body);
+        return;
+      }
+      if (!isInitializeRequest(req.body)) {
+        // Любое сообщение, включая уведомления и ответы клиента: иначе чужой
+        // notifications/cancelled отменил бы запрос владельца, а ответ владельцу
+        // по совпавшему JSON-RPC id мог бы уйти в HTTP-ответ чужого запроса
+        logForeignSession(req, sessionId, existing, owner, "отклонён, 404");
+        jsonRpcError(res, 404, -32001, "Session not found");
+        return;
+      }
+      logForeignSession(req, sessionId, existing, owner, "initialize, создаётся новая сессия");
     }
 
-    // Новая сессия: initialize без session id (спецификация) или с
-    // устаревшим session id — лояльное восстановление после рестарта
-    // сервера или истечения TTL, чтобы клиент не застревал на ошибке
+    // Новая сессия: initialize без session id (спецификация), с устаревшим
+    // session id — лояльное восстановление после рестарта сервера или истечения
+    // TTL, чтобы клиент не застревал на ошибке, — или с id чужой сессии
     if (isInitializeRequest(req.body)) {
       const creds = getSessionCredentials(req);
 
@@ -735,6 +893,7 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
             cachedInstructions = instr;
           },
           skipHealthCheck: true,
+          onClientClosing: trackClientClosing,
           // Запись файлов save_file в HTTP-режиме — только в белый каталог
           saveFileAllowedDir: config.saveFileDir ?? join(tmpdir(), "mcp-files"),
         });
@@ -747,6 +906,14 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
         });
         return;
       }
+
+      // clientInfo прошёл схему initialize SDK: name и version — строки
+      const clientInfo = (
+        req.body as { params?: { clientInfo?: { name?: string; version?: string } } }
+      ).params?.clientInfo;
+      const clientLabel = sanitizeForLog(
+        [clientInfo?.name, clientInfo?.version].filter((v) => typeof v === "string").join("/"),
+      );
 
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -762,24 +929,45 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
               }
             }
             if (!oldest) break; // все сессии с живыми стримами — не рвём их
-            oldest[1].transport.close().catch(() => {});
-            sessions.delete(oldest[0]);
-            logger.debug(`Сессия ${oldest[0]} вытеснена по лимиту maxSessions`);
+            void closeSession(oldest[0], oldest[1], "evicted");
           }
-          sessions.set(id, { transport, server, lastActivity: Date.now(), activeStreams: 0 });
-          logger.debug(`Streamable HTTP сессия создана: ${id}`);
+          const now = Date.now();
+          sessions.set(id, {
+            transport,
+            server,
+            lastActivity: now,
+            activeStreams: 0,
+            ownerKey: owner.key,
+            ownerLogin: owner.login,
+            createdAt: now,
+            requests: 1,
+          });
+          logger.info(
+            `MCP-сессия создана: sid=${shortSessionId(id)} user=${owner.login} ` +
+              `ip=${req.ip ?? "-"} client=${clientLabel} ua=${sanitizeForLog(req.get("user-agent"))}`,
+          );
         },
       });
 
       transport.onclose = () => {
-        if (transport.sessionId) {
-          sessions.delete(transport.sessionId);
-          logger.debug(`Streamable HTTP сессия закрыта: ${transport.sessionId}`);
+        const id = transport.sessionId;
+        const entry = id ? sessions.get(id) : undefined;
+        if (id && entry && entry.transport === transport) {
+          sessions.delete(id);
+          logSessionClosed(id, entry, "transport");
         }
       };
 
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
+
+      // Транспорт отклонил initialize (например, неверный Accept) и сессия не
+      // зарегистрирована: закрываем сервер, иначе его клиент 1С и открытые им
+      // сеансы 1С остались бы висеть без владельца
+      const registered = transport.sessionId ? sessions.get(transport.sessionId) : undefined;
+      if (registered?.transport !== transport) {
+        await server.close().catch(() => {});
+      }
       return;
     }
 
@@ -793,26 +981,38 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
     jsonRpcError(res, 400, -32000, "Bad Request: Mcp-Session-Id header is required");
   });
 
-  app.get("/mcp", async (req: Request, res: Response) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    const entry = sessionId ? sessions.get(sessionId) : undefined;
-    if (!entry) {
-      jsonRpcError(res, 404, -32001, "Session not found");
-      return;
-    }
-    trackResponse(entry, res);
-    await entry.transport.handleRequest(req, res);
-  });
-
-  app.delete("/mcp", async (req: Request, res: Response) => {
+  app.get("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     const entry = sessionId ? sessions.get(sessionId) : undefined;
     if (!sessionId || !entry) {
       jsonRpcError(res, 404, -32001, "Session not found");
       return;
     }
-    await entry.transport.close();
-    sessions.delete(sessionId);
+    const owner = requestOwner(req);
+    if (!isOwner(entry, owner)) {
+      logForeignSession(req, sessionId, entry, owner, "отклонён, 404");
+      jsonRpcError(res, 404, -32001, "Session not found");
+      return;
+    }
+    entry.requests++;
+    trackResponse(entry, res);
+    await entry.transport.handleRequest(req, res);
+  });
+
+  app.delete("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    const entry = sessionId ? sessions.get(sessionId) : undefined;
+    if (!sessionId || !entry) {
+      jsonRpcError(res, 404, -32001, "Session not found");
+      return;
+    }
+    const owner = requestOwner(req);
+    if (!isOwner(entry, owner)) {
+      logForeignSession(req, sessionId, entry, owner, "закрытие отклонено, 404");
+      jsonRpcError(res, 404, -32001, "Session not found");
+      return;
+    }
+    await closeSession(sessionId, entry, "delete");
     res.status(200).end();
   });
 
@@ -1244,9 +1444,19 @@ export async function createHttpApp(config: Config): Promise<HttpAppHandle> {
 
     // Закрываем все транспорты сессий параллельно
     await Promise.allSettled(
-      Array.from(sessions.values()).map((entry) => entry.transport.close().catch(() => {})),
+      Array.from(sessions.entries()).map(([id, entry]) => closeSession(id, entry, "shutdown")),
     );
     sessions.clear();
+    // Транспорты закрыты, их клиенты 1С завершают сеансы — дожидаемся, но не дольше
+    // CLIENT_CLOSE_WAIT_MS: долгий вызов в полёте не должен держать остановку
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([...clientClosings]),
+      new Promise<void>((resolve) => {
+        waitTimer = setTimeout(resolve, CLIENT_CLOSE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(waitTimer);
   };
 
   return { app, dispose };
@@ -1263,9 +1473,10 @@ export async function runHttpServer(config: Config): Promise<void> {
   // Graceful shutdown — ожидаем завершения активных сессий
   const shutdown = async () => {
     logger.info("Остановка HTTP-сервера...");
-    await dispose();
-    // Закрываем HTTP-сервер (перестаем принимать новые соединения)
+    // Сначала перестаём принимать соединения: пока dispose ждёт закрытия
+    // сессий, новые initialize создавали бы сессии, которые никто не закроет
     httpServer.close();
+    await dispose();
     // Рвём keep-alive и SSE-соединения: иначе close() будет ждать их
     // закрытия бесконечно и процесс зависнет до kill-таймаута
     httpServer.closeAllConnections();

@@ -10,9 +10,10 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createHttpApp, type HttpAppHandle } from "../src/http-server.js";
+import { createHttpApp, isMcpPath, type HttpAppHandle } from "../src/http-server.js";
 import { setLogLevel } from "../src/logger.js";
 import type { Config } from "../src/config.js";
+import { startOneCMock, type OneCMock } from "./onec-mock.js";
 
 // --- Мок 1С ---
 
@@ -36,6 +37,9 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     onecPassword: "pass",
     onecServiceRoot: "mcp",
     onecTimeout: 5000,
+    onecSessionManagement: "auto",
+    onecSessionPoolSize: 4,
+    onecSessionMaxAgeMs: 900_000,
     serverName: "test-mcp",
     serverVersion: "0.0.0",
     logLevel: "ERROR",
@@ -749,6 +753,514 @@ describe("недоступность 1С: подробный текст ошиб
     } finally {
       await app.stop();
       await new Promise<void>((resolve) => half.close(() => resolve()));
+    }
+  });
+});
+
+// =============================================
+// Изоляция пользователей: MCP-сессия принадлежит владельцу токена
+// =============================================
+
+describe("изоляция пользователей OAuth2 на /mcp", () => {
+  interface OneCCall {
+    path: string;
+    auth: string | undefined;
+    method: string | undefined;
+  }
+
+  let isoOnec: Server;
+  let isoOnecUrl: string;
+  const calls: OneCCall[] = [];
+
+  const basic = (login: string, password: string) =>
+    "Basic " + Buffer.from(`${login}:${password}`).toString("base64");
+
+  beforeAll(async () => {
+    // Мок 1С принимает любые учётки и запоминает, с какой пришёл каждый запрос
+    isoOnec = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        calls.push({ path: req.url ?? "", auth: req.headers.authorization, method: req.method });
+        res.setHeader("content-type", "application/json");
+        if (req.url?.endsWith("/health")) {
+          res.end(JSON.stringify({ status: "ok" }));
+          return;
+        }
+        let parsed: { id?: unknown; method?: string } = {};
+        try {
+          parsed = JSON.parse(body) as { id?: unknown; method?: string };
+        } catch {
+          // пустое тело
+        }
+        const result =
+          parsed.method === "tools/call"
+            ? { content: [{ type: "text", text: "ok" }], isError: false }
+            : { instructions: "test", tools: [], resources: [], prompts: [] };
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? null, result }));
+      });
+    });
+    await new Promise<void>((resolve) => isoOnec.listen(0, "127.0.0.1", resolve));
+    isoOnecUrl = `http://127.0.0.1:${(isoOnec.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => isoOnec.close(() => resolve()));
+  });
+
+  async function startOAuthApp(overrides: Partial<Config> = {}) {
+    return startApp({
+      onecUrl: isoOnecUrl,
+      onecUsername: undefined,
+      onecPassword: "",
+      authMode: "oauth2",
+      sessionTtlMs: 60_000,
+      authRateLimitMaxAttempts: 0,
+      ...overrides,
+    });
+  }
+
+  async function passwordGrant(
+    base: string,
+    username: string,
+    password: string,
+  ): Promise<{ access: string; refresh: string }> {
+    const res = await fetch(`${base}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "password", username, password }).toString(),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { access_token: string; refresh_token: string };
+    return { access: json.access_token, refresh: json.refresh_token };
+  }
+
+  async function initAs(base: string, token: string, sessionId?: string): Promise<string> {
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: ACCEPT,
+      authorization: `Bearer ${token}`,
+    };
+    if (sessionId) headers["mcp-session-id"] = sessionId;
+    const res = await fetch(`${base}/mcp`, { method: "POST", headers, body: initializeBody() });
+    expect(res.status).toBe(200);
+    const sid = res.headers.get("mcp-session-id");
+    expect(sid).toBeTruthy();
+    await res.body?.cancel();
+    return sid as string;
+  }
+
+  function toolCallBody(id = 7): string {
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "whoami", arguments: {} },
+    });
+  }
+
+  async function send(
+    base: string,
+    opts: { token?: string; sessionId?: string; body?: string; method?: string; path?: string },
+  ): Promise<Response> {
+    const headers: Record<string, string> = { accept: ACCEPT };
+    if (opts.body !== undefined) headers["content-type"] = "application/json";
+    if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+    if (opts.sessionId) headers["mcp-session-id"] = opts.sessionId;
+    return fetch(`${base}${opts.path ?? "/mcp"}`, {
+      method: opts.method ?? "POST",
+      headers,
+      body: opts.body,
+    });
+  }
+
+  function rpcCallsSince(mark: number): OneCCall[] {
+    return calls.slice(mark).filter((c) => c.path.endsWith("/rpc"));
+  }
+
+  it("запрос с токеном B в сессию A отклоняется 404 и не уходит в 1С под A", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const bob = await passwordGrant(base, "bob", "pb");
+      const sidA = await initAs(base, alice.access);
+
+      const mark = calls.length;
+      const res = await send(base, { token: bob.access, sessionId: sidA, body: toolCallBody() });
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as { error?: { code?: number } };
+      expect(body.error?.code).toBe(-32001);
+      expect(rpcCallsSince(mark)).toHaveLength(0);
+
+      // Владелец продолжает работать в своей сессии, в 1С — под своей учёткой
+      const own = await send(base, { token: alice.access, sessionId: sidA, body: toolCallBody() });
+      expect(own.status).toBe(200);
+      await readSseResult(own);
+      const rpc = rpcCallsSince(mark);
+      expect(rpc.length).toBeGreaterThan(0);
+      expect(rpc.every((c) => c.auth === basic("alice", "pa"))).toBe(true);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("уведомление с токеном B в сессию A отклоняется 404", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const bob = await passwordGrant(base, "bob", "pb");
+      const sidA = await initAs(base, alice.access);
+      const res = await send(base, {
+        token: bob.access,
+        sessionId: sidA,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 7 },
+        }),
+      });
+      expect(res.status).toBe(404);
+      await res.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("GET и DELETE с токеном B в сессию A отклоняются 404, сессия A остаётся жива", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const bob = await passwordGrant(base, "bob", "pb");
+      const sidA = await initAs(base, alice.access);
+
+      const get = await send(base, { token: bob.access, sessionId: sidA, method: "GET" });
+      expect(get.status).toBe(404);
+      await get.body?.cancel();
+
+      const del = await send(base, { token: bob.access, sessionId: sidA, method: "DELETE" });
+      expect(del.status).toBe(404);
+      await del.body?.cancel();
+
+      const own = await send(base, { token: alice.access, sessionId: sidA, body: toolsListBody() });
+      expect(own.status).toBe(200);
+      await own.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("DELETE владельцем закрывает его сессию", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const sidA = await initAs(base, alice.access);
+      const del = await send(base, { token: alice.access, sessionId: sidA, method: "DELETE" });
+      expect(del.status).toBe(200);
+      const after = await send(base, {
+        token: alice.access,
+        sessionId: sidA,
+        body: toolsListBody(),
+      });
+      expect(after.status).toBe(404);
+      await after.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("initialize с токеном B и id сессии A создаёт новую сессию B, сессия A жива", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const bob = await passwordGrant(base, "bob", "pb");
+      const sidA = await initAs(base, alice.access);
+
+      const mark = calls.length;
+      const sidB = await initAs(base, bob.access, sidA);
+      expect(sidB).not.toBe(sidA);
+      expect(rpcCallsSince(mark).every((c) => c.auth === basic("bob", "pb"))).toBe(true);
+
+      const ownA = await send(base, {
+        token: alice.access,
+        sessionId: sidA,
+        body: toolsListBody(),
+      });
+      expect(ownA.status).toBe(200);
+      await ownA.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("после ротации refresh-токена владелец продолжает в той же сессии", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const sidA = await initAs(base, alice.access);
+      const refreshed = await fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: alice.refresh,
+        }).toString(),
+      });
+      expect(refreshed.status).toBe(200);
+      const { access_token } = (await refreshed.json()) as { access_token: string };
+      expect(access_token).not.toBe(alice.access);
+
+      const res = await send(base, { token: access_token, sessionId: sidA, body: toolsListBody() });
+      expect(res.status).toBe(200);
+      await res.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("тот же логин с другим паролем не попадает в сессию со старым паролем", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const oldPass = await passwordGrant(base, "alice", "old");
+      const newPass = await passwordGrant(base, "alice", "new");
+      const sid = await initAs(base, oldPass.access);
+      const res = await send(base, {
+        token: newPass.access,
+        sessionId: sid,
+        body: toolsListBody(),
+      });
+      expect(res.status).toBe(404);
+      await res.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("чужие запросы не продлевают TTL сессии", async () => {
+    const app = await startOAuthApp({ sessionTtlMs: 300 });
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const bob = await passwordGrant(base, "bob", "pb");
+      const sidA = await initAs(base, alice.access);
+      // Боб «стучится» в сессию дольше её TTL
+      for (let i = 0; i < 10; i++) {
+        const r = await send(base, { token: bob.access, sessionId: sidA, body: toolsListBody() });
+        expect(r.status).toBe(404);
+        await r.body?.cancel();
+        await sleep(100);
+      }
+      const own = await send(base, { token: alice.access, sessionId: sidA, body: toolsListBody() });
+      expect(own.status).toBe(404); // сессия истекла: Боб её не удержал
+      await own.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("проверка токена распознаёт /mcp в любом регистре и кодировке (без опоры на маршрутизатор)", () => {
+    for (const path of [
+      "/mcp",
+      "/MCP",
+      "/Mcp",
+      "/mcp/",
+      "/%6Dcp",
+      "/%4DCP",
+      "/MCP/x",
+      "/mcp/.well-known/x",
+    ]) {
+      expect(isMcpPath(path), path).toBe(true);
+    }
+    for (const path of ["/", "/token", "/authorize", "/health", "/m%63"]) {
+      expect(isMcpPath(path), path).toBe(false);
+    }
+  });
+
+  it("путь /mcp в другом регистре или с кодированием не обходит проверку токена", async () => {
+    const app = await startOAuthApp();
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "pa");
+      const sidA = await initAs(base, alice.access);
+      const mark = calls.length;
+      for (const path of ["/MCP", "/Mcp", "/mcp/", "/%6Dcp", "/%4DCP"]) {
+        for (const method of ["POST", "GET", "DELETE"]) {
+          const res = await send(base, {
+            sessionId: sidA,
+            method,
+            path,
+            body: method === "POST" ? toolCallBody() : undefined,
+          });
+          expect([401, 404], `${method} ${path}`).toContain(res.status);
+          await res.body?.cancel();
+        }
+      }
+      expect(rpcCallsSince(mark)).toHaveLength(0);
+      // Сессия A не закрыта чужим DELETE по обходному пути
+      const own = await send(base, { token: alice.access, sessionId: sidA, body: toolsListBody() });
+      expect(own.status).toBe(200);
+      await own.body?.cancel();
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("попытка войти в чужую сессию пишется в WARNING с обоими логинами, без секретов", async () => {
+    const app = await startOAuthApp();
+    setLogLevel("WARNING");
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const alice = await passwordGrant(base, "alice", "secret-a");
+      const bob = await passwordGrant(base, "bob", "secret-b");
+      const sidA = await initAs(base, alice.access);
+      const res = await send(base, { token: bob.access, sessionId: sidA, body: toolCallBody() });
+      expect(res.status).toBe(404);
+      await res.body?.cancel();
+      await initAs(base, bob.access, sidA);
+      await sleep(50);
+
+      const lines = spy.mock.calls.map((c) => String(c[0]));
+      const foreign = lines.filter((l) => l.includes("WARNING") && l.includes("чуж"));
+      expect(foreign.length).toBeGreaterThanOrEqual(2);
+      for (const l of foreign) {
+        expect(l).toContain("alice");
+        expect(l).toContain("bob");
+      }
+      const all = lines.join("\n");
+      for (const secret of ["secret-a", "secret-b", alice.access, bob.access, sidA]) {
+        expect(all).not.toContain(secret);
+      }
+    } finally {
+      spy.mockRestore();
+      setLogLevel("ERROR");
+      await app.stop();
+    }
+  });
+});
+
+// =============================================
+// Сеансы 1С в HTTP-режиме: публикация с reuseSessions=use
+// =============================================
+
+describe("HTTP-режим с публикацией 1С в reuseSessions=use", () => {
+  let useMock: OneCMock;
+
+  beforeAll(async () => {
+    useMock = await startOneCMock("use");
+  });
+
+  afterAll(async () => {
+    await useMock.close();
+  });
+
+  async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error("условие не выполнилось вовремя");
+      await sleep(20);
+    }
+  }
+
+  it("вход по паролю проверяет учётку в сеансе 1С и закрывает его", async () => {
+    const app = await startApp({
+      onecUrl: useMock.url,
+      authMode: "oauth2",
+      onecUsername: undefined,
+      authRateLimitMaxAttempts: 0,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${app.port}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: "carol",
+          password: "pc",
+        }).toString(),
+      });
+      expect(res.status).toBe(200);
+      await res.body?.cancel();
+      await waitFor(() => useMock.sessions.size === 0);
+      expect(useMock.requests.some((r) => r.ibsession === "finish")).toBe(true);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("MCP-сессия работает в сеансе 1С, а остановка прокси завершает сеансы 1С", async () => {
+    const app = await startApp({ onecUrl: useMock.url, sessionTtlMs: 60_000 });
+    let stopped = false;
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const sid = await initializeSession(base);
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: ACCEPT, "mcp-session-id": sid },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        }),
+      });
+      const msg = (await readSseResult(res)) as { result: { content: Array<{ text: string }> } };
+      expect(msg.result.content[0]?.text).toBe("served-as:admin");
+      expect(useMock.sessions.size).toBeGreaterThan(0);
+
+      await app.stop();
+      stopped = true;
+      expect(useMock.sessions.size).toBe(0);
+    } finally {
+      if (!stopped) await app.stop();
+    }
+  });
+
+  it("неудавшийся initialize (неверный Accept) не оставляет висящих сеансов 1С", async () => {
+    // OAuth2 без статической учётки: instructions не закешированы при старте,
+    // и initialize идёт в 1С под учёткой пользователя — открывает сеанс
+    const app = await startApp({
+      onecUrl: useMock.url,
+      authMode: "oauth2",
+      onecUsername: undefined,
+      authRateLimitMaxAttempts: 0,
+      sessionTtlMs: 60_000,
+    });
+    try {
+      const base = `http://127.0.0.1:${app.port}`;
+      const tokenRes = await fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: "dave",
+          password: "pd",
+        }).toString(),
+      });
+      const { access_token } = (await tokenRes.json()) as { access_token: string };
+      await waitFor(() => useMock.sessions.size === 0);
+      const before = useMock.rpcExecutions;
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "text/plain",
+          authorization: `Bearer ${access_token}`,
+        },
+        body: initializeBody(),
+      });
+      expect(useMock.rpcExecutions).toBeGreaterThan(before); // сеанс 1С действительно открывался
+      expect(res.status).toBe(406);
+      await res.body?.cancel();
+      await waitFor(() => useMock.sessions.size === 0);
+    } finally {
+      await app.stop();
     }
   });
 });

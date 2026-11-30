@@ -24,6 +24,31 @@ export function formatError(err: unknown): string {
   return String(err);
 }
 
+/**
+ * Значение, присланное клиентом (clientInfo, User-Agent, имя инструмента), в строку лога:
+ * без переводов строк и управляющих символов — иначе клиент мог бы подделать
+ * соседние строки лога, — и с ограничением длины.
+ */
+export function sanitizeForLog(value: string | number | undefined | null, maxLength = 200): string {
+  if (value === undefined || value === null) return "-";
+  let text = "";
+  for (const ch of String(value)) {
+    const code = ch.charCodeAt(0);
+    text += code < 0x20 || code === 0x7f ? " " : ch;
+  }
+  text = text.trim();
+  if (!text) return "-";
+  return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
+}
+
+/**
+ * Идентификатор MCP-сессии в логе: первые 8 символов. Полный идентификатор вместе
+ * с токеном открывает сессию, поэтому целиком в лог не пишется.
+ */
+export function shortSessionId(id: string | undefined): string {
+  return id ? id.slice(0, 8) : "-";
+}
+
 function log(level: LogLevel, module: string, message: string): void {
   if (LEVELS[level] < LEVELS[currentLevel]) return;
   const ts = new Date().toISOString();

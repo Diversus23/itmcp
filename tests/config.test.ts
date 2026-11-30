@@ -31,6 +31,9 @@ const MCP_KEYS = [
   "MCP_MAX_SESSIONS",
   "MCP_SAVE_FILE_DIR",
   "MCP_ALLOWED_HOSTS",
+  "MCP_ONEC_SESSION_MANAGEMENT",
+  "MCP_ONEC_SESSION_POOL_SIZE",
+  "MCP_ONEC_SESSION_MAX_AGE_MS",
 ];
 
 describe("getConfig", () => {
@@ -180,6 +183,36 @@ describe("getConfig", () => {
   it("отвергает отрицательный лимит попыток", () => {
     process.env.MCP_ONEC_URL = "http://localhost/base";
     process.env.MCP_AUTH_RATE_LIMIT_MAX_ATTEMPTS = "-1";
+    expect(() => getConfig()).toThrow();
+  });
+
+  it("сеансы 1С: по умолчанию auto, пул 4, срок 15 минут", () => {
+    process.env.MCP_ONEC_URL = "http://localhost/base";
+    const config = getConfig();
+    expect(config.onecSessionManagement).toBe("auto");
+    expect(config.onecSessionPoolSize).toBe(4);
+    expect(config.onecSessionMaxAgeMs).toBe(900_000);
+  });
+
+  it("сеансы 1С: читает MCP_ONEC_SESSION_* из окружения", () => {
+    process.env.MCP_ONEC_URL = "http://localhost/base";
+    process.env.MCP_ONEC_SESSION_MANAGEMENT = "off";
+    process.env.MCP_ONEC_SESSION_POOL_SIZE = "2";
+    process.env.MCP_ONEC_SESSION_MAX_AGE_MS = "60000";
+    const config = getConfig();
+    expect(config.onecSessionManagement).toBe("off");
+    expect(config.onecSessionPoolSize).toBe(2);
+    expect(config.onecSessionMaxAgeMs).toBe(60_000);
+  });
+
+  it("сеансы 1С: отвергает неизвестный режим и размер пула вне 1..32", () => {
+    process.env.MCP_ONEC_URL = "http://localhost/base";
+    process.env.MCP_ONEC_SESSION_MANAGEMENT = "always";
+    expect(() => getConfig()).toThrow();
+    delete process.env.MCP_ONEC_SESSION_MANAGEMENT;
+    process.env.MCP_ONEC_SESSION_POOL_SIZE = "0";
+    expect(() => getConfig()).toThrow();
+    process.env.MCP_ONEC_SESSION_POOL_SIZE = "33";
     expect(() => getConfig()).toThrow();
   });
 

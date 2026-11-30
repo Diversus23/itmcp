@@ -15,11 +15,20 @@ import {
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { OneCClient, formatOneCError } from "./onec-client.js";
+import { OneCClient, formatOneCError, type OneCSessionOptions } from "./onec-client.js";
 import type { Config } from "./config.js";
-import { createLogger, formatError } from "./logger.js";
+import { createLogger, formatError, sanitizeForLog, shortSessionId } from "./logger.js";
 
 const logger = createLogger("mcp-proxy");
+
+/** Настройки сеансов 1С клиента из конфигурации прокси. */
+export function onecSessionOptions(config: Config): OneCSessionOptions {
+  return {
+    management: config.onecSessionManagement,
+    poolSize: config.onecSessionPoolSize,
+    maxAgeMs: config.onecSessionMaxAgeMs,
+  };
+}
 
 /**
  * Предварительная загрузка instructions из 1С.
@@ -35,6 +44,7 @@ export async function prefetchInstructions(config: Config): Promise<string | und
       config.onecPassword,
       config.onecServiceRoot,
       config.onecTimeout,
+      onecSessionOptions(config),
     );
     try {
       const initResult = await client.initialize({
@@ -66,6 +76,12 @@ export interface MCPProxyOptions {
   saveFileAllowedDir?: string;
   /** Пропустить health-check 1С (вызывающий код уже проверил доступность). */
   skipHealthCheck?: boolean;
+  /**
+   * Вызывается при закрытии сервера с промисом закрытия клиента 1С: завершение
+   * сеансов 1С (IBSession: finish) асинхронно, и остановка процесса должна его
+   * дождаться, иначе сеансы висят до истечения и держат лицензии.
+   */
+  onClientClosing?: (closing: Promise<void>) => void;
 }
 
 /**
@@ -83,6 +99,7 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
     onInstructionsFetched,
     saveFileAllowedDir,
     skipHealthCheck,
+    onClientClosing,
   } = options;
 
   // Создаем клиент 1С для этого сервера (per-session)
@@ -92,29 +109,36 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
     password,
     config.onecServiceRoot,
     config.onecTimeout,
+    onecSessionOptions(config),
   );
-
-  // Проверяем подключение к 1С при создании сессии
-  if (!skipHealthCheck) {
-    await client.checkHealth();
-  }
 
   // Если instructions не загружены при старте (OAuth2), получаем через сессионный клиент
   let resolvedInstructions = instructions;
-  if (!resolvedInstructions) {
-    try {
-      const initResult = await client.initialize({
-        name: config.serverName,
-        version: config.serverVersion,
-      });
-      resolvedInstructions = initResult.instructions as string | undefined;
-      if (resolvedInstructions) {
-        logger.debug("Instructions получены через сессионный клиент");
-        onInstructionsFetched?.(resolvedInstructions);
-      }
-    } catch (e) {
-      logger.warning(`Не удалось получить instructions: ${formatError(e)}`);
+  try {
+    // Проверяем подключение к 1С при создании сессии
+    if (!skipHealthCheck) {
+      await client.checkHealth();
     }
+
+    if (!resolvedInstructions) {
+      try {
+        const initResult = await client.initialize({
+          name: config.serverName,
+          version: config.serverVersion,
+        });
+        resolvedInstructions = initResult.instructions as string | undefined;
+        if (resolvedInstructions) {
+          logger.debug("Instructions получены через сессионный клиент");
+          onInstructionsFetched?.(resolvedInstructions);
+        }
+      } catch (e) {
+        logger.warning(`Не удалось получить instructions: ${formatError(e)}`);
+      }
+    }
+  } catch (e) {
+    // Сервер не создан — клиент (и открытые им сеансы 1С) закрываем сами
+    await client.close();
+    throw e;
   }
 
   const mcpServer = new McpServer(
@@ -135,9 +159,12 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
 
   logger.debug(`Создан MCP-прокси, URL: ${config.onecUrl}`);
 
-  // Закрытие клиента при закрытии сервера (onclose ожидает void-колбэк)
+  // Закрытие клиента при закрытии сервера. onclose ожидает void-колбэк,
+  // поэтому промис закрытия отдаётся вызывающему через onClientClosing
   server.onclose = () => {
-    void client.close();
+    const closing = client.close();
+    onClientClosing?.(closing);
+    void closing;
   };
 
   // --- Tools ---
@@ -175,8 +202,16 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
     return { tools, nextCursor };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args } = request.params;
+    const startedAt = Date.now();
+    // Итог вызова без аргументов (в них бывают персональные данные): кто, в
+    // какой сессии, что и чем закончилось — для разбора инцидентов доступа
+    const logOutcome = (outcome: string) =>
+      logger.info(
+        `Инструмент ${sanitizeForLog(name, 80)}: sid=${shortSessionId(extra.sessionId)} ` +
+          `user=${username || "-"} ${Date.now() - startedAt}ms ${outcome}`,
+      );
     try {
       // save_file выполняется локально в proxy (скачивание файла на диск)
       if (name === "save_file") {
@@ -184,6 +219,7 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
         const destPath = (args as Record<string, unknown>)?.path as string | undefined;
 
         if (!fileId) {
+          logOutcome("isError");
           return {
             content: [
               { type: "text" as const, text: JSON.stringify({ error: "file_id is required" }) },
@@ -194,6 +230,7 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
 
         logger.debug(`save_file: скачивание ${fileId}`);
         const result = await client.downloadFile(fileId, destPath, saveFileAllowedDir);
+        logOutcome("ok");
 
         return {
           content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -207,10 +244,12 @@ export async function createMCPProxyServer(options: MCPProxyOptions): Promise<Mc
       if (result.isError) {
         logger.error(`Ошибка выполнения инструмента ${name}`);
       }
+      logOutcome(result.isError ? "isError" : "ok");
 
       return { content: result.content, isError: result.isError };
     } catch (e) {
       logger.error(`Ошибка при вызове инструмента ${name}`, e);
+      logOutcome("exception");
       return {
         content: [
           { type: "text" as const, text: `Ошибка выполнения инструмента: ${formatOneCError(e)}` },

@@ -19,6 +19,24 @@ const configSchema = z.object({
   onecPassword: z.string().default(""),
   onecServiceRoot: z.string().default("mcp"),
   onecTimeout: z.coerce.number().int().min(1000).default(120_000),
+  /**
+   * Управление сеансами 1С: auto — первый запрос без свободного сеанса несёт
+   * `IBSession: start`; если публикация выдаёт cookie ibsession (reuseSessions=use),
+   * запросы идут в этом сеансе, иначе (AutoUse/DontUse) — как раньше.
+   * off — заголовки управления сеансами не отправляются никогда.
+   */
+  onecSessionManagement: z.enum(["auto", "off"]).default("auto"),
+  /**
+   * Максимум одновременных сеансов 1С на одну MCP-сессию. 1С выполняет запросы
+   * одного сеанса последовательно, поэтому параллельным вызовам нужны разные.
+   */
+  onecSessionPoolSize: z.coerce.number().int().min(1).max(32).default(4),
+  /**
+   * Максимальный возраст сеанса 1С (мс): после него сеанс закрывается и
+   * открывается заново с проверкой учётки — блокировка пользователя и смена
+   * пароля в 1С вступают в силу не позже этого срока.
+   */
+  onecSessionMaxAgeMs: z.coerce.number().int().min(1000).default(900_000),
 
   // Настройки MCP
   serverName: z.string().default("Управление IT-отделом 8 MCP"),
@@ -147,6 +165,9 @@ export function getConfig(): Config {
     onecPassword: env("ONEC_PASSWORD"),
     onecServiceRoot: env("ONEC_SERVICE_ROOT"),
     onecTimeout: env("ONEC_TIMEOUT"),
+    onecSessionManagement: env("ONEC_SESSION_MANAGEMENT"),
+    onecSessionPoolSize: env("ONEC_SESSION_POOL_SIZE"),
+    onecSessionMaxAgeMs: env("ONEC_SESSION_MAX_AGE_MS"),
     serverName: env("SERVER_NAME"),
     serverVersion: undefined,
     sessionTtlMs: env("SESSION_TTL_MS"),

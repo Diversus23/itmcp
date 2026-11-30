@@ -2,6 +2,7 @@
  * Клиент для взаимодействия с HTTP-сервисом 1С.
  */
 
+import { createHash } from "node:crypto";
 import { Agent, type Dispatcher } from "undici";
 import { createWriteStream } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -221,17 +222,66 @@ const IIS_URL_RE = /(?:Запрошенный URL-адрес|Requested URL)\s+(\
 const IIS_PATH_RE =
   /(?:Физический путь|Physical Path)\s+(.+?)(?=\s+(?:Метод входа|Logon Method)|$)/;
 
+/** BOM в начале тела: веб-расширение 1С отдаёт с ним XML и JSON исключений. */
+const LEADING_BOM = new RegExp(`^${String.fromCharCode(0xfeff)}`);
+
+function unescapeXml(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * Тексты descr из исключения веб-расширения 1С (XML или JSON с BOM):
+ * сначала вложенное исключение — оно точнее, — затем внешнее.
+ */
+function vrsDescriptions(rawBody: string): string[] {
+  const body = rawBody.replace(LEADING_BOM, "").trim();
+  if (body.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(body) as {
+        exception?: { descr?: unknown; inner?: { descr?: unknown } };
+      };
+      return [parsed.exception?.inner?.descr, parsed.exception?.descr].filter(
+        (d): d is string => typeof d === "string",
+      );
+    } catch {
+      return [];
+    }
+  }
+  return Array.from(body.matchAll(/<descr[^>]*>([\s\S]*?)<\/descr>/g), (m) =>
+    unescapeXml(m[1] ?? ""),
+  );
+}
+
 /**
  * Разбирает тело ошибочного ответа в короткую сводку (для message) и
- * полные подробности (для лога). Тело может быть страницей IIS, JSON или
- * простым текстом.
+ * полные подробности (для лога). Тело может быть страницей IIS, исключением
+ * веб-расширения 1С (XML/JSON), JSON или простым текстом.
  */
 function describeErrorBody(
   contentType: string,
   rawBody: string,
 ): { summary: string; detail: string; iisModule?: string } {
-  const body = rawBody.trim();
+  const body = rawBody.replace(LEADING_BOM, "").trim();
   if (!body) return { summary: "", detail: "" };
+
+  if (body.includes(VRS_NAMESPACE)) {
+    const descriptions = vrsDescriptions(body);
+    if (descriptions.length > 0) {
+      // Первая строка каждого descr: дальше идут ID и пути исходников платформы
+      const summary = descriptions
+        .map((d) => collapseWhitespace(d.split("\n")[0] ?? ""))
+        .join(" / ");
+      return {
+        summary: truncate(summary, MAX_SUMMARY_LENGTH),
+        detail: truncate(collapseWhitespace(descriptions.join(" / ")), MAX_DETAIL_LENGTH),
+      };
+    }
+  }
 
   if (/json/i.test(contentType) || body.startsWith("{")) {
     try {
@@ -283,16 +333,130 @@ async function readBodyCapped(body: AsyncIterable<Uint8Array>, maxBytes: number)
   return Buffer.concat(chunks).subarray(0, maxBytes).toString("utf8");
 }
 
+/** Управление сеансами 1С: auto — заголовком IBSession, если публикация их выдаёт; off — никогда. */
+export type OneCSessionManagement = "auto" | "off";
+
+export interface OneCSessionOptions {
+  /** По умолчанию auto. */
+  management?: OneCSessionManagement;
+  /** Максимум одновременных сеансов 1С клиента (по умолчанию 4). */
+  poolSize?: number;
+  /** Максимальный возраст сеанса 1С, мс (по умолчанию 15 мин). */
+  maxAgeMs?: number;
+}
+
+const DEFAULT_SESSION_POOL_SIZE = 4;
+const DEFAULT_SESSION_MAX_AGE_MS = 15 * 60_000;
+/** Таймаут запроса IBSession: finish — закрытие не должно держать завершение процесса. */
+const SESSION_FINISH_TIMEOUT_MS = 5_000;
+
+/**
+ * Сеанс 1С, открытый заголовком `IBSession: start`.
+ *
+ * Значение cookie — самостоятельные учётные данные: 1С исполняет запрос с живым
+ * cookie под владельцем сеанса, не сверяя Authorization. Поэтому cookie живёт
+ * только в пуле одного клиента (одной учётки), не логируется и не сохраняется.
+ */
+interface OneCSession {
+  cookie: string;
+  createdAt: number;
+  /** Когда сеанс последний раз вернулся в пул: простой дольше потерянного — тоже под подозрением. */
+  lastUsedAt: number;
+  busy: boolean;
+  /** Короткий хеш cookie — для корреляции в логах вместо самого значения. */
+  tag: string;
+}
+
+/** Чем запрос пользуется: сеансом из пула, открытием нового сеанса или ничем. */
+type SessionSlot = { kind: "session"; session: OneCSession } | { kind: "start" } | { kind: "none" };
+
+/**
+ * Режим публикации, как его увидел клиент: unknown — ещё не ясно; managed — 1С
+ * выдаёт cookie на `IBSession: start` (reuseSessions=use); unmanaged — не выдаёт
+ * (AutoUse/DontUse), запросы идут как раньше, только с Authorization.
+ */
+type SessionMode = "unknown" | "managed" | "unmanaged";
+
+/**
+ * Ответ веб-расширения 1С «сеанса нет». Возникает до вызова обработчика
+ * HTTP-сервиса, поэтому повтор запроса не исполнит его дважды.
+ *   - header-required: 400, нет заголовка управления сеансами и cookie, либо
+ *     cookie неизвестного сеанса;
+ *   - gone: исключение с вложенным SeanceContextException «Сеанс отсутствует
+ *     или удален» — сеанс завершён или истёк (GET получает 404, POST — 500).
+ *     Без сеанса обработчик не запускается. Остаточный риск — сеанс, удалённый
+ *     администратором во время выполнения запроса: такой ответ неотличим.
+ */
+type NoSessionKind = "header-required" | "gone";
+
+const VRS_NAMESPACE = "http://v8.1c.ru/8.2/virtual-resource-system";
+
+function detectNoSession(status: number, body: string): NoSessionKind | undefined {
+  // Код зависит от метода: GET — 404, POST — 500 («Ошибка работы сеанса»,
+  // reason -3); признак один — вложенный SeanceContextException
+  if (body.includes(VRS_NAMESPACE) && body.includes("SeanceContextException")) return "gone";
+  if (status === 400 && body.includes(VRS_NAMESPACE)) {
+    const descr = vrsDescriptions(body).join(" ");
+    if (/управления сеансами|session/i.test(descr)) return "header-required";
+  }
+  return undefined;
+}
+
+/** Значение cookie ibsession из Set-Cookie (строка или массив, имя без учёта регистра). */
+function sessionCookieFrom(headers: Dispatcher.ResponseData["headers"]): string | undefined {
+  const raw = headers["set-cookie"];
+  const lines = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const line of lines) {
+    const m = /^\s*(ibsession)=([^;\s]+)/i.exec(line);
+    if (m) return `${m[1]}=${m[2]}`;
+  }
+  return undefined;
+}
+
+function cookieTag(cookie: string): string {
+  return createHash("sha256").update(cookie).digest("hex").slice(0, 8);
+}
+
+function hintForNoSession(kind: NoSessionKind, management: OneCSessionManagement): string {
+  if (management === "off") {
+    return (
+      "HTTP-сервис 1С работает с повторным использованием сеансов (reuseSessions=use) и " +
+      "требует заголовок IBSession. Включите MCP_ONEC_SESSION_MANAGEMENT=auto или переведите " +
+      "сервис в режим AutoUse."
+    );
+  }
+  return kind === "gone"
+    ? "Сеанс 1С завершён (истёк или закрыт администратором) во время запроса. Повторите запрос."
+    : "1С не приняла сеанс прокси и не открыла новый. Проверьте настройки повторного использования сеансов публикации (reuseSessions).";
+}
+
 export class OneCClient {
   private readonly serviceBaseUrl: string;
   private readonly authHeader: string;
+  private readonly login: string;
   private readonly agent: Agent;
   private readonly originUrl: string;
   private readonly rpcPath: string;
   private readonly healthPath: string;
   private readonly timeout: number;
   private rpcIdCounter = 0;
-  private closed = false;
+
+  // --- Сеансы 1С ---
+  private readonly management: OneCSessionManagement;
+  private readonly poolSize: number;
+  private readonly maxAgeMs: number;
+  private mode: SessionMode = "unknown";
+  private readonly sessions: OneCSession[] = [];
+  /** Запросы с `IBSession: start` в полёте — занимают места пула. */
+  private opening = 0;
+  private readonly slotWaiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
+  private readonly pendingFinishes = new Set<Promise<void>>();
+
+  // --- Жизненный цикл ---
+  private inFlight = 0;
+  private readonly idleWaiters: Array<() => void> = [];
+  private closing = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(
     baseUrl: string,
@@ -300,10 +464,16 @@ export class OneCClient {
     password: string,
     serviceRoot: string = "mcp",
     timeout: number = 120_000,
+    sessionOptions: OneCSessionOptions = {},
   ) {
     this.serviceBaseUrl = OneCClient.buildServiceUrl(baseUrl, serviceRoot);
     this.authHeader = "Basic " + Buffer.from(`${username}:${password}`).toString("base64");
+    this.login = username || "-";
     this.timeout = timeout;
+    this.management = sessionOptions.management ?? "auto";
+    this.poolSize = Math.max(1, sessionOptions.poolSize ?? DEFAULT_SESSION_POOL_SIZE);
+    this.maxAgeMs = Math.max(1, sessionOptions.maxAgeMs ?? DEFAULT_SESSION_MAX_AGE_MS);
+    if (this.management === "off") this.mode = "unmanaged";
 
     // Кешируем разобранные URL для повторного использования
     const rpcParsed = new URL(`${this.serviceBaseUrl}/rpc`);
@@ -328,84 +498,312 @@ export class OneCClient {
   }
 
   private ensureOpen(): void {
-    if (this.closed) {
+    if (this.closing) {
       throw new Error("OneCClient уже закрыт");
     }
   }
 
-  private async request(
-    path: string,
-    options: { method?: string; body?: string } = {},
-  ): Promise<Dispatcher.ResponseData> {
-    this.ensureOpen();
+  // --- Пул сеансов 1С ---
 
+  /**
+   * Место для запроса: свободный сеанс пула; при его отсутствии и свободном
+   * месте — открытие нового (`IBSession: start` в самом запросе); иначе ожидание.
+   * 1С выполняет запросы одного сеанса последовательно, поэтому параллельным
+   * вызовам нужны разные сеансы — иначе ожидание в очереди 1С съедает таймаут.
+   *
+   * `forceStart` — повтор после потери сеанса: сеансы пула не берутся (после
+   * долгого простоя они, скорее всего, мертвы так же), открывается новый; если
+   * пул полон, ради него закрывается свободный сеанс.
+   */
+  private async acquireSlot(forceStart = false): Promise<SessionSlot> {
+    for (;;) {
+      this.ensureOpen();
+      if (this.mode === "unmanaged") return { kind: "none" };
+
+      this.retireExpiredFree();
+      const free = this.sessions.find((s) => !s.busy);
+      if (free && !forceStart) {
+        free.busy = true;
+        return { kind: "session", session: free };
+      }
+      if (this.sessions.length + this.opening < this.poolSize) {
+        this.opening++;
+        return { kind: "start" };
+      }
+      if (free) {
+        this.retire(free, "место для нового сеанса");
+        continue;
+      }
+      await new Promise<void>((resolve, reject) => this.slotWaiters.push({ resolve, reject }));
+    }
+  }
+
+  /**
+   * Возврат места. `cookie` — значение из Set-Cookie ответа, `dead` — 1С ответила,
+   * что сеанса нет, `ok` — запрос успешен (2xx).
+   */
+  private releaseSlot(
+    slot: SessionSlot,
+    outcome: { cookie?: string; dead?: boolean; ok?: boolean },
+  ): void {
+    if (slot.kind === "start") {
+      this.opening--;
+      if (outcome.cookie && !outcome.dead) {
+        const session: OneCSession = {
+          cookie: outcome.cookie,
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+          busy: false,
+          tag: cookieTag(outcome.cookie),
+        };
+        this.sessions.push(session);
+        this.mode = "managed";
+        logger.info(
+          `Сеанс 1С открыт: user=${this.login} сеанс=${session.tag} ` +
+            `в пуле ${this.sessions.length}/${this.poolSize}`,
+        );
+      } else if (outcome.ok && !outcome.cookie) {
+        // Успешный ответ на start без cookie: публикация не управляет сеансами
+        // по заголовку (AutoUse/DontUse) — дальше запросы как раньше
+        this.switchToUnmanaged();
+      }
+    } else if (slot.kind === "session") {
+      const session = slot.session;
+      session.busy = false;
+      if (outcome.dead) {
+        this.removeSession(session);
+        // Свободные сеансы, простаивающие не меньше потерянного, скорее всего
+        // истекли вместе с ним: закрываем их, а не раздаём следующим запросам
+        for (const other of [...this.sessions]) {
+          if (!other.busy && other.lastUsedAt <= session.lastUsedAt) {
+            this.retire(other, "простой не меньше потерянного сеанса");
+          }
+        }
+      } else {
+        session.lastUsedAt = Date.now();
+        if (outcome.cookie && outcome.cookie !== session.cookie) {
+          session.cookie = outcome.cookie;
+          session.tag = cookieTag(outcome.cookie);
+        }
+        if (Date.now() - session.createdAt > this.maxAgeMs) {
+          this.retire(session, "срок сеанса");
+        }
+      }
+    }
+    this.wakeWaiters(this.mode === "unmanaged" ? Infinity : 1);
+  }
+
+  private switchToUnmanaged(): void {
+    if (this.mode === "unmanaged") return;
+    this.mode = "unmanaged";
+    logger.debug(
+      `1С не выдала сеанс на IBSession: start — работа без управления сеансами: user=${this.login}`,
+    );
+    for (const session of [...this.sessions]) {
+      if (!session.busy) this.retire(session, "публикация без управления сеансами");
+    }
+  }
+
+  private wakeWaiters(count: number): void {
+    for (let i = 0; i < count && this.slotWaiters.length > 0; i++) {
+      this.slotWaiters.shift()?.resolve();
+    }
+  }
+
+  private removeSession(session: OneCSession): void {
+    const i = this.sessions.indexOf(session);
+    if (i >= 0) this.sessions.splice(i, 1);
+  }
+
+  private retireExpiredFree(): void {
+    const now = Date.now();
+    for (const session of [...this.sessions]) {
+      if (!session.busy && now - session.createdAt > this.maxAgeMs) {
+        this.retire(session, "срок сеанса");
+      }
+    }
+  }
+
+  /** Убирает сеанс из пула и завершает его в 1С в фоне (close() дождётся). */
+  private retire(session: OneCSession, reason: string): void {
+    this.removeSession(session);
+    const p = this.finishSession(session, reason).finally(() => this.pendingFinishes.delete(p));
+    this.pendingFinishes.add(p);
+  }
+
+  private async finishSession(session: OneCSession, reason: string): Promise<void> {
     try {
-      return await this.agent.request({
+      const response = await this.agent.request({
+        origin: this.originUrl,
+        path: this.healthPath,
+        method: "GET",
+        headers: { authorization: this.authHeader, cookie: session.cookie, IBSession: "finish" },
+        headersTimeout: SESSION_FINISH_TIMEOUT_MS,
+        bodyTimeout: SESSION_FINISH_TIMEOUT_MS,
+      });
+      await response.body.dump();
+      logger.info(
+        `Сеанс 1С закрыт: user=${this.login} сеанс=${session.tag} причина=${reason} ` +
+          `HTTP ${response.statusCode}`,
+      );
+    } catch (e) {
+      logger.debug(
+        `Не удалось завершить сеанс 1С ${session.tag}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+
+  // --- Запросы ---
+
+  /**
+   * Запрос к 1С с учётом сеансов. `consume` читает успешный ответ целиком: место
+   * в пуле освобождается после него. Ответ «сеанса нет» повторяется один раз с
+   * новым сеансом; таймауты, сетевые ошибки и прочие ответы не повторяются.
+   */
+  private async execute<T>(
+    path: string,
+    options: { method?: string; body?: string; json?: boolean },
+    consume: (response: Dispatcher.ResponseData) => Promise<T>,
+  ): Promise<T> {
+    this.ensureOpen();
+    this.inFlight++;
+    try {
+      return await this.executeAttempt(path, options, consume, true);
+    } finally {
+      this.inFlight--;
+      if (this.inFlight === 0) {
+        for (const resolve of this.idleWaiters.splice(0)) resolve();
+      }
+    }
+  }
+
+  private async executeAttempt<T>(
+    path: string,
+    options: { method?: string; body?: string; json?: boolean },
+    consume: (response: Dispatcher.ResponseData) => Promise<T>,
+    allowRetry: boolean,
+    forceStart = false,
+  ): Promise<T> {
+    const slot = await this.acquireSlot(forceStart);
+    let released = false;
+    const release = (outcome: { cookie?: string; dead?: boolean; ok?: boolean }) => {
+      if (released) return;
+      released = true;
+      this.releaseSlot(slot, outcome);
+    };
+
+    const headers: Record<string, string> = { authorization: this.authHeader };
+    if (options.json) headers["content-type"] = "application/json";
+    if (slot.kind === "session") headers.cookie = slot.session.cookie;
+    if (slot.kind === "start") headers.IBSession = "start";
+
+    let response: Dispatcher.ResponseData;
+    try {
+      response = await this.agent.request({
         origin: this.originUrl,
         path,
         method: options.method ?? "GET",
-        headers: {
-          authorization: this.authHeader,
-          "content-type": "application/json",
-        },
+        headers,
         body: options.body,
         headersTimeout: this.timeout,
         bodyTimeout: this.timeout,
       });
     } catch (e) {
-      const code = networkErrorCode(e);
-      if (!code) throw e;
-      // Адрес сервера — во внутренние подробности, наружу только код ошибки
-      const detail = `${this.originUrl}${path}: ${e instanceof Error ? e.message : String(e)}`;
-      logger.warning(`Нет связи с 1С [${detail}]`);
-      throw new OneCConnectionError(
-        code,
-        `Нет связи с 1С (${code})`,
-        hintForConnectionCode(code),
-        detail,
-      );
+      release({});
+      throw this.toConnectionError(e, path);
+    }
+
+    const cookie = sessionCookieFrom(response.headers);
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      const errorBody = await this.readErrorBody(response);
+      const noSession = detectNoSession(response.statusCode, errorBody.text);
+      if (noSession) {
+        release({ dead: slot.kind === "session" });
+        // «Сеанс завершён» повторяем только для запроса в сеансе по cookie: без
+        // cookie обработчик мог уже отработать (сеанс удалён во время запроса), и
+        // повтор исполнил бы вызов дважды. «Нет заголовка» — до обработчика всегда
+        const retryable = noSession === "gone" ? slot.kind === "session" : slot.kind !== "start";
+        if (this.management === "auto" && !this.closing && allowRetry && retryable) {
+          if (slot.kind === "none") {
+            // Сервис перевели в reuseSessions=use: дальше — с сеансами
+            this.mode = "unknown";
+          }
+          logger.info(
+            `Сеанс 1С ${noSession === "gone" ? "завершён" : "не принят"} ` +
+              `(HTTP ${response.statusCode}) — запрос повторяется с новым сеансом: user=${this.login}` +
+              `${slot.kind === "session" ? ` сеанс=${slot.session.tag}` : ""}`,
+          );
+          return this.executeAttempt(path, options, consume, false, true);
+        }
+        throw this.toHttpError(response.statusCode, errorBody, noSession);
+      }
+      release({ cookie });
+      throw this.toHttpError(response.statusCode, errorBody);
+    }
+
+    try {
+      return await consume(response);
+    } finally {
+      release({ cookie, ok: true });
     }
   }
 
-  /**
-   * Строит ошибку по не-2xx ответу, прочитав тело: без него причину сбоя
-   * (например, страницу IIS с кодом 0x80004005) не увидеть.
-   */
-  private async toHttpError(response: Dispatcher.ResponseData): Promise<OneCHttpError> {
-    const status = response.statusCode;
-    let rawBody = "";
+  private toConnectionError(e: unknown, path: string): unknown {
+    const code = networkErrorCode(e);
+    if (!code) return e;
+    // Адрес сервера — во внутренние подробности, наружу только код ошибки
+    const detail = `${this.originUrl}${path}: ${e instanceof Error ? e.message : String(e)}`;
+    logger.warning(`Нет связи с 1С [${detail}]`);
+    return new OneCConnectionError(
+      code,
+      `Нет связи с 1С (${code})`,
+      hintForConnectionCode(code),
+      detail,
+    );
+  }
+
+  private async readErrorBody(
+    response: Dispatcher.ResponseData,
+  ): Promise<{ text: string; contentType: string }> {
+    let text = "";
     try {
-      rawBody = await readBodyCapped(response.body, MAX_ERROR_BODY_BYTES);
+      text = await readBodyCapped(response.body, MAX_ERROR_BODY_BYTES);
     } catch {
       // тело недоступно — остаётся только код статуса
     }
+    return { text, contentType: String(response.headers["content-type"] ?? "") };
+  }
 
-    const contentType = String(response.headers["content-type"] ?? "");
-    const { summary, detail, iisModule } = describeErrorBody(contentType, rawBody);
+  /**
+   * Строит ошибку по не-2xx ответу: без тела причину сбоя (например, страницу
+   * IIS с кодом 0x80004005) не увидеть.
+   */
+  private toHttpError(
+    status: number,
+    errorBody: { text: string; contentType: string },
+    noSession?: NoSessionKind,
+  ): OneCHttpError {
+    const { summary, detail, iisModule } = describeErrorBody(errorBody.contentType, errorBody.text);
     const message = summary ? `HTTP ${status}: ${summary}` : `HTTP ${status}`;
 
     // 4xx — штатные отказы (логируются вызывающим кодом); 5xx — сбой на стороне 1С
     if (status >= 500) {
       logger.warning(`1С ответила ${message}${detail ? ` [${detail}]` : ""}`);
     }
-    return new OneCHttpError(
-      status,
-      message,
-      hintForHttpStatus(status, iisModule),
-      detail || undefined,
-    );
+    const hint = noSession
+      ? hintForNoSession(noSession, this.management)
+      : hintForHttpStatus(status, iisModule);
+    return new OneCHttpError(status, message, hint, detail || undefined);
   }
 
   async checkHealth(): Promise<boolean> {
     logger.debug(`Запрос состояния здоровья: ${this.serviceBaseUrl}/health`);
 
-    const response = await this.request(this.healthPath);
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw await this.toHttpError(response);
-    }
-
-    const text = await response.body.text();
-    const json = JSON.parse(text) as Record<string, unknown>;
+    const json = await this.execute(this.healthPath, {}, async (response) => {
+      const text = await response.body.text();
+      return JSON.parse(text) as Record<string, unknown>;
+    });
     if (json.status === "ok") {
       logger.debug("Сервис 1С доступен и здоров (статус OK).");
       return true;
@@ -431,16 +829,11 @@ export class OneCClient {
 
     logger.debug(`JSON-RPC запрос: ${method}`);
 
-    const response = await this.request(this.rpcPath, {
-      method: "POST",
-      body: JSON.stringify(rpcRequest),
-    });
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw await this.toHttpError(response);
-    }
-
-    const text = await response.body.text();
+    const text = await this.execute(
+      this.rpcPath,
+      { method: "POST", body: JSON.stringify(rpcRequest), json: true },
+      (response) => response.body.text(),
+    );
 
     let rpcResponse: JsonRpcResponse;
     try {
@@ -632,79 +1025,84 @@ export class OneCClient {
     destPath?: string,
     allowedDir?: string,
   ): Promise<{ path: string; size: number; mimeType: string; filename: string }> {
-    this.ensureOpen();
-
     const filePath = `${this.rpcPath.replace(/\/rpc$/, "")}/files/${encodeURIComponent(fileRefId)}`;
 
     logger.debug(`Скачивание файла: ${fileRefId}`);
 
-    const response = await this.agent.request({
-      origin: this.originUrl,
-      path: filePath,
-      method: "GET",
-      headers: {
-        authorization: this.authHeader,
-      },
-      headersTimeout: this.timeout,
-      bodyTimeout: this.timeout,
+    // Общий путь запросов: cookie сеанса, восстановление после потери сеанса и
+    // ошибка 1С в виде OneCHttpError со сводкой и подсказкой, а не сырым телом
+    return this.execute(filePath, {}, async (response) => {
+      const contentDisposition = response.headers["content-disposition"] as string | undefined;
+      const mimeType = (response.headers["content-type"] as string) ?? "application/octet-stream";
+      const contentLength = parseInt((response.headers["content-length"] as string) ?? "0", 10);
+
+      let filename = fileRefId;
+      if (contentDisposition) {
+        const match = contentDisposition.match(/filename="([^"]+)"/);
+        if (match?.[1]) {
+          filename = match[1];
+        }
+      }
+      // Санитизация: только базовое имя — Content-Disposition приходит извне
+      // и не должен управлять каталогом записи (path traversal)
+      filename = basename(filename.replace(/\\/g, "/"));
+      if (!filename || filename === "." || filename === "..") {
+        filename = fileRefId;
+      }
+
+      let outputPath: string;
+      if (allowedDir) {
+        const dir = resolve(allowedDir);
+        outputPath = destPath ? resolve(dir, destPath) : join(dir, filename);
+        const rel = relative(dir, outputPath);
+        if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+          await response.body.dump();
+          throw new Error(
+            `Destination path is outside of the allowed directory: ${destPath ?? filename}`,
+          );
+        }
+        await mkdir(dirname(outputPath), { recursive: true });
+      } else if (destPath) {
+        outputPath = destPath;
+      } else {
+        const tempDir = join(tmpdir(), "mcp-files");
+        await mkdir(tempDir, { recursive: true });
+        outputPath = join(tempDir, filename);
+      }
+
+      const fileStream = createWriteStream(outputPath);
+      await pipeline(Readable.from(response.body), fileStream);
+
+      const size = contentLength || fileStream.bytesWritten;
+
+      logger.debug(`Файл сохранен: ${outputPath} (${size} bytes)`);
+
+      return { path: outputPath, size, mimeType, filename };
     });
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      const text = await response.body.text();
-      throw new Error(`Download failed: HTTP ${response.statusCode} - ${text}`);
-    }
-
-    const contentDisposition = response.headers["content-disposition"] as string | undefined;
-    const mimeType = (response.headers["content-type"] as string) ?? "application/octet-stream";
-    const contentLength = parseInt((response.headers["content-length"] as string) ?? "0", 10);
-
-    let filename = fileRefId;
-    if (contentDisposition) {
-      const match = contentDisposition.match(/filename="([^"]+)"/);
-      if (match?.[1]) {
-        filename = match[1];
-      }
-    }
-    // Санитизация: только базовое имя — Content-Disposition приходит извне
-    // и не должен управлять каталогом записи (path traversal)
-    filename = basename(filename.replace(/\\/g, "/"));
-    if (!filename || filename === "." || filename === "..") {
-      filename = fileRefId;
-    }
-
-    let outputPath: string;
-    if (allowedDir) {
-      const dir = resolve(allowedDir);
-      outputPath = destPath ? resolve(dir, destPath) : join(dir, filename);
-      const rel = relative(dir, outputPath);
-      if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
-        throw new Error(
-          `Destination path is outside of the allowed directory: ${destPath ?? filename}`,
-        );
-      }
-      await mkdir(dirname(outputPath), { recursive: true });
-    } else if (destPath) {
-      outputPath = destPath;
-    } else {
-      const tempDir = join(tmpdir(), "mcp-files");
-      await mkdir(tempDir, { recursive: true });
-      outputPath = join(tempDir, filename);
-    }
-
-    const fileStream = createWriteStream(outputPath);
-    await pipeline(Readable.from(response.body), fileStream);
-
-    const size = contentLength || fileStream.bytesWritten;
-
-    logger.debug(`Файл сохранен: ${outputPath} (${size} bytes)`);
-
-    return { path: outputPath, size, mimeType, filename };
   }
 
+  /**
+   * Закрытие: новые запросы и повторы запрещаются, запросы в полёте
+   * дожидаются, затем все сеансы 1С завершаются `IBSession: finish` — иначе
+   * они висели бы до истечения и держали лицензии.
+   */
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    await this.agent.close();
-    logger.debug("Соединение с 1С закрыто");
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    for (const waiter of this.slotWaiters.splice(0)) {
+      waiter.reject(new Error("OneCClient уже закрыт"));
+    }
+    this.closePromise = (async () => {
+      if (this.inFlight > 0) {
+        await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+      }
+      for (const session of [...this.sessions]) {
+        this.retire(session, "закрытие клиента");
+      }
+      await Promise.allSettled([...this.pendingFinishes]);
+      await this.agent.close();
+      logger.debug("Соединение с 1С закрыто");
+    })();
+    return this.closePromise;
   }
 }

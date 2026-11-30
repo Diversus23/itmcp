@@ -14,8 +14,12 @@ export async function runStdioServer(config: Config): Promise<void> {
 
   const instructions = await prefetchInstructions(config);
 
+  let clientClosing: Promise<void> | undefined;
   const server = await createMCPProxyServer({
     config,
+    onClientClosing: (closing) => {
+      clientClosing = closing;
+    },
     username: config.onecUsername ?? "",
     password: config.onecPassword,
     instructions,
@@ -29,6 +33,15 @@ export async function runStdioServer(config: Config): Promise<void> {
   const shutdown = async () => {
     logger.info("Получен сигнал завершения, закрытие stdio сервера...");
     await server.close();
+    // Завершение сеансов 1С (IBSession: finish) — до выхода процесса, но не дольше 5 с
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      clientClosing,
+      new Promise<void>((resolve) => {
+        waitTimer = setTimeout(resolve, 5_000);
+      }),
+    ]);
+    clearTimeout(waitTimer);
   };
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
